@@ -72,9 +72,11 @@
       pendingTitleSave = null;
       if (job.title) {
         jobs.push(api.updateMeta(job.id, { title: job.title }).catch(err => {
+          const msg = cleanErr(err);
+          if (/no longer exists|not found|ENOENT/i.test(msg)) return;
           hadError = true;
           if (!pendingTitleSave) pendingTitleSave = job;
-          setStatus('Could not save title: ' + cleanErr(err), true);
+          setStatus('Could not save title: ' + msg, true);
         }));
       }
     }
@@ -93,13 +95,15 @@
           }
         },
         err => {
+          const msg = cleanErr(err);
+          if (/no longer exists|not found|ENOENT/i.test(msg)) return;
           hadError = true;
           if (!pendingNotesSave) pendingNotesSave = job;
           if (state.selectedId === job.id) {
             const el = $('#mtgNotesSaved');
             if (el) el.textContent = 'Save failed';
           }
-          setStatus('Could not save notes: ' + cleanErr(err), true);
+          setStatus('Could not save notes: ' + msg, true);
         }
       ));
     }
@@ -656,6 +660,7 @@
   }
 
   async function openMeeting(id) {
+    clearConfirmDelete();
     // Advance openSeq & selectedId BEFORE flushing so rapid navigation D never loses to slower flush of C
     const seq = ++openSeq;
     state.selectedId = id || null;
@@ -685,6 +690,7 @@
   }
 
   async function startNewMeeting(opts = {}) {
+    clearConfirmDelete();
     try {
       const { hadError } = await flushPendingEdits();
       if (hadError) {
@@ -709,7 +715,8 @@
   }
 
   function syncConfigToMain() {
-    if (!configLoaded) return;
+    if (!configLoaded && !window.__voxaConfigLoaded) return;
+    configLoaded = true;
     const b = window.__voxaBridge;
     if (!b) return;
     const data = b.getState();
@@ -858,20 +865,27 @@
     $('#mtgStartBtn').onclick = () => startNewMeeting();
     $('#mtgHeroStartBtn').onclick = () => startNewMeeting();
     $('#mtgPauseBtn').onclick = async () => {
-      if (state.active.paused) await api.resume();
-      else await api.pause();
-      state.active = await api.getState();
-      renderTopControls();
+      try {
+        if (state.active.paused) await api.resume();
+        else await api.pause();
+        state.active = await api.getState();
+        renderTopControls();
+      } catch (err) {
+        setStatus('Pause/resume failed: ' + cleanErr(err), true);
+      }
     };
     $('#mtgStopBtn').onclick = async () => {
+      const stoppingId = state.active.meetingId;
+      state.stoppingId = stoppingId;
       setStatus('Stopping and finishing transcription…');
       $('#mtgStopBtn').disabled = true;
       try {
+        await flushPendingEdits();
         await api.stop();
       } catch (err) {
-        setStatus('Stop failed: ' + err.message);
+        setStatus('Stop failed: ' + cleanErr(err), true);
       } finally {
-        $('#mtgStopBtn').disabled = false;
+        if (state.stoppingId === stoppingId) state.stoppingId = null;
         state.active = await api.getState().catch(() => state.active);
         renderTopControls();
       }
@@ -891,13 +905,13 @@
       if (state.callEndedHint && state.active.active) {
         state.callEndedHint = null;
         renderTopControls();
-        await api.keepRecording?.();
+        await api.keepRecording?.().catch(() => {});
         return;
       }
       const key = state.pendingPrompt?.sessionKey;
       state.pendingPrompt = null;
       renderTopControls();
-      if (key) await api.dismissPrompt(key);
+      if (key) await api.dismissPrompt(key).catch(() => {});
     };
 
     // Search meetings list
@@ -908,22 +922,55 @@
       searchT = setTimeout(refreshList, 180);
     };
 
-    // Click meeting item / delete
+    // Click meeting item / 2-click inline delete confirmation
     $('#mtgList').addEventListener('click', async e => {
       const del = e.target.closest('[data-del-mtg]');
       if (del) {
         e.stopPropagation();
         const id = del.dataset.delMtg;
+        if (confirmDeleteId !== id) {
+          confirmDeleteId = id;
+          clearTimeout(confirmDeleteTimer);
+          confirmDeleteTimer = setTimeout(() => {
+            if (confirmDeleteId === id) {
+              confirmDeleteId = null;
+              renderList();
+            }
+          }, 3000);
+          renderList();
+          return;
+        }
+        clearConfirmDelete();
+        // Cancel armed save timers for the deleted meeting
+        if (pendingTitleSave && pendingTitleSave.id === id) {
+          clearTimeout(titleSaveTimer);
+          titleSaveTimer = null;
+          pendingTitleSave = null;
+        }
+        if (pendingNotesSave && pendingNotesSave.id === id) {
+          clearTimeout(notesSaveTimer);
+          notesSaveTimer = null;
+          pendingNotesSave = null;
+        }
         try {
           await api.delete(id);
-          if (state.selectedId === id) {
-            state.selectedId = null;
-            state.meeting = null;
-            renderDetailShell();
-          }
           await refreshList();
+          if (state.selectedId === id) {
+            openSeq++;
+            state.renamingSpeakerId = null;
+            state.speakerFilter = 'all';
+            state.transcriptQuery = '';
+            const nextId = state.list.length > 0 ? state.list[0].id : null;
+            if (nextId) {
+              await openMeeting(nextId);
+            } else {
+              state.selectedId = null;
+              state.meeting = null;
+              renderDetailShell();
+            }
+          }
         } catch (err) {
-          setStatus(err.message);
+          setStatus('Delete failed: ' + cleanErr(err), true);
         }
         return;
       }
@@ -946,10 +993,17 @@
         if (!job || !job.title) return;
         try {
           const updated = await api.updateMeta(job.id, { title: job.title });
-          if (state.selectedId === job.id) state.meeting = updated;
+          if (state.selectedId === job.id && state.meeting) {
+            state.meeting.title = updated.title;
+            state.meeting.hasCustomTitle = updated.hasCustomTitle;
+          }
           await refreshList();
         } catch (err) {
-          setStatus('Could not save title: ' + err.message);
+          const msg = cleanErr(err);
+          if (!/no longer exists|not found|ENOENT/i.test(msg)) {
+            if (!pendingTitleSave) pendingTitleSave = job;
+            setStatus('Could not save title: ' + msg, true);
+          }
         }
       }, 500);
     };
@@ -970,10 +1024,16 @@
         if (!job) return;
         try {
           await api.updateMeta(job.id, { notes: job.notes });
-          if (state.selectedId === job.id) $('#mtgNotesSaved').textContent = 'Saved';
+          if (state.selectedId === job.id && !pendingNotesSave) {
+            $('#mtgNotesSaved').textContent = 'Saved';
+          }
         } catch (err) {
-          if (state.selectedId === job.id) $('#mtgNotesSaved').textContent = 'Save failed';
-          setStatus('Could not save notes: ' + err.message);
+          const msg = cleanErr(err);
+          if (!/no longer exists|not found|ENOENT/i.test(msg)) {
+            if (!pendingNotesSave) pendingNotesSave = job;
+            if (state.selectedId === job.id) $('#mtgNotesSaved').textContent = 'Save failed';
+            setStatus('Could not save notes: ' + msg, true);
+          }
         }
       }, 550);
     };
@@ -986,11 +1046,16 @@
       const name = e.target.value.trim();
       if (!name) return;
       e.target.value = '';
-      const next = [...new Set([...(state.meeting.participants || []), name])];
-      const updated = await api.updateMeta(targetId, { participants: next });
-      if (state.selectedId === targetId) {
-        state.meeting = updated;
-        renderDetailShell();
+      try {
+        await flushPendingEdits();
+        const next = [...new Set([...(state.meeting?.participants || []), name])];
+        const updated = await api.updateMeta(targetId, { participants: next });
+        if (state.selectedId === targetId) {
+          state.meeting = updated;
+          renderDetailShell();
+        }
+      } catch (err) {
+        setStatus('Could not add participant: ' + cleanErr(err), true);
       }
     });
     $('#mtgPartList').addEventListener('click', async e => {
@@ -998,11 +1063,16 @@
       if (!rm || !state.meeting) return;
       const targetId = state.meeting.id;
       const target = rm.dataset.rmPart;
-      const next = (state.meeting.participants || []).filter(p => p !== target);
-      const updated = await api.updateMeta(targetId, { participants: next });
-      if (state.selectedId === targetId) {
-        state.meeting = updated;
-        renderDetailShell();
+      try {
+        await flushPendingEdits();
+        const next = (state.meeting?.participants || []).filter(p => p !== target);
+        const updated = await api.updateMeta(targetId, { participants: next });
+        if (state.selectedId === targetId) {
+          state.meeting = updated;
+          renderDetailShell();
+        }
+      } catch (err) {
+        setStatus('Could not remove participant: ' + cleanErr(err), true);
       }
     });
 
@@ -1020,13 +1090,17 @@
       const targetId = state.meeting.id;
       await flushPendingEdits();
       state.summarizing = true;
+      state.summaryError = null;
+      state.leftTab = 'summary';
       renderLeftPane();
       try {
         const updated = await api.summarize(targetId);
         if (updated && state.selectedId === targetId) state.meeting = updated;
         await refreshList();
       } catch (err) {
-        setStatus('Summary failed: ' + err.message);
+        const msg = cleanErr(err);
+        state.summaryError = msg;
+        setStatus('Summary failed: ' + msg, true);
       } finally {
         state.summarizing = false;
         renderDetailShell();
@@ -1037,18 +1111,27 @@
       const idx = e.target.dataset?.actIdx;
       if (idx === undefined || !state.meeting) return;
       const targetId = state.meeting.id;
-      const updated = await api.toggleAction(targetId, Number(idx), e.target.checked);
-      if (state.selectedId === targetId) {
-        state.meeting = updated;
-        renderLeftPane();
+      try {
+        const updated = await api.toggleAction(targetId, Number(idx), e.target.checked);
+        if (state.selectedId === targetId) {
+          state.meeting = updated;
+          renderLeftPane();
+        }
+      } catch (err) {
+        setStatus('Could not update action item: ' + cleanErr(err), true);
       }
     });
 
-    // Clickable timestamps in Summary & Q&A
+    // Clickable timestamps & Open Settings inline link inside detail pane
     $('#mtgDetail').addEventListener('click', e => {
       const tsBtn = e.target.closest('[data-jump-sec]');
       if (tsBtn) {
         jumpToTimestamp(Number(tsBtn.dataset.jumpSec));
+        return;
+      }
+      const setBtn = e.target.closest('[data-open-settings]');
+      if (setBtn) {
+        document.querySelector('[data-v=settings]')?.click();
       }
     });
 
@@ -1058,6 +1141,7 @@
       const targetId = state.meeting.id;
       await flushPendingEdits();
       state.asking = true;
+      state.askError = null;
       renderLeftPane();
       try {
         const res = await api.ask(targetId, q.trim());
@@ -1066,7 +1150,9 @@
           $('#mtgAskInp').value = '';
         }
       } catch (err) {
-        setStatus('Ask failed: ' + err.message);
+        const msg = cleanErr(err);
+        state.askError = msg;
+        setStatus('Ask failed: ' + msg, true);
       } finally {
         state.asking = false;
         renderLeftPane();
@@ -1081,37 +1167,33 @@
       if (c) submitQuestion(c.dataset.askQ);
     });
 
-    // Export & Copy buttons (capture button ref BEFORE await since Event.currentTarget resets to null)
+    // Export & Copy buttons (capture button ref BEFORE await; store origLabel once to prevent "Copied!" lock)
     const flashBtn = (btn, label) => {
       if (!btn) return;
-      const orig = btn.textContent;
+      if (!btn.dataset.origLabel) btn.dataset.origLabel = btn.textContent;
+      const prev = flashTimers.get(btn);
+      if (prev) clearTimeout(prev);
       btn.textContent = label;
-      setTimeout(() => { btn.textContent = orig; }, 1400);
+      flashTimers.set(btn, setTimeout(() => {
+        btn.textContent = btn.dataset.origLabel;
+        flashTimers.delete(btn);
+      }, 1400));
     };
-    $('#mtgCopySumBtn').onclick = async e => {
+    const copyMode = async (btn, mode) => {
       if (!state.meeting) return;
-      const btn = e.currentTarget;
       try {
-        const md = await api.exportText(state.meeting.id, 'summary');
+        const md = await api.exportText(state.meeting.id, mode);
         if (api.copyClipboard) api.copyClipboard(md);
         else await navigator.clipboard.writeText(md);
         flashBtn(btn, 'Copied!');
       } catch (err) {
-        setStatus('Copy failed: ' + err.message);
+        setStatus('Copy failed: ' + cleanErr(err), true);
       }
     };
-    $('#mtgCopyMdBtn').onclick = async e => {
-      if (!state.meeting) return;
-      const btn = e.currentTarget;
-      try {
-        const md = await api.exportText(state.meeting.id, 'full');
-        if (api.copyClipboard) api.copyClipboard(md);
-        else await navigator.clipboard.writeText(md);
-        flashBtn(btn, 'Copied!');
-      } catch (err) {
-        setStatus('Copy failed: ' + err.message);
-      }
-    };
+    $('#mtgCopySumBtn').onclick = e => copyMode(e.currentTarget, 'summary');
+    const copyTrBtn = $('#mtgCopyTrBtn');
+    if (copyTrBtn) copyTrBtn.onclick = e => copyMode(e.currentTarget, 'transcript');
+    $('#mtgCopyMdBtn').onclick = e => copyMode(e.currentTarget, 'full');
     $('#mtgExportBtn').onclick = async e => {
       if (!state.meeting) return;
       const btn = e.currentTarget;
@@ -1119,8 +1201,31 @@
         const res = await api.exportFile(state.meeting.id);
         if (!res.canceled) flashBtn(btn, 'Exported!');
       } catch (err) {
-        setStatus('Export failed: ' + err.message);
+        setStatus('Export failed: ' + cleanErr(err), true);
       }
+    };
+
+    const closeRenameBar = (restoreFocus = false) => {
+      const prevSpId = state.renamingSpeakerId;
+      const returnEl = renameReturnFocus;
+      state.renamingSpeakerId = null;
+      renameReturnFocus = null;
+      renderSpeakerBar();
+      if (restoreFocus) {
+        if (returnEl && document.contains(returnEl)) {
+          returnEl.focus();
+        } else if (prevSpId) {
+          const fallback = document.querySelector(`#mtgSpeakerBar [data-sp-rename="${CSS.escape(prevSpId)}"]`);
+          if (fallback) fallback.focus();
+        }
+      }
+    };
+
+    const openRenameBar = (spId, triggerEl) => {
+      renameReturnFocus = triggerEl || document.activeElement;
+      state.renamingSpeakerId = spId;
+      renderSpeakerBar();
+      setTimeout(() => { $('#mtgRenameInp')?.focus(); $('#mtgRenameInp')?.select(); }, 20);
     };
 
     // Speaker bar filter & inline rename
@@ -1128,9 +1233,7 @@
       const ren = e.target.closest('[data-sp-rename]');
       if (ren) {
         e.stopPropagation();
-        state.renamingSpeakerId = ren.dataset.spRename;
-        renderSpeakerBar();
-        setTimeout(() => { $('#mtgRenameInp')?.focus(); $('#mtgRenameInp')?.select(); }, 20);
+        openRenameBar(ren.dataset.spRename, ren);
         return;
       }
       const pill = e.target.closest('[data-sp-filter]');
@@ -1145,9 +1248,7 @@
     $('#mtgTranscriptFeed').addEventListener('click', e => {
       const spBtn = e.target.closest('[data-sp-rename]');
       if (spBtn) {
-        state.renamingSpeakerId = spBtn.dataset.spRename;
-        renderSpeakerBar();
-        setTimeout(() => { $('#mtgRenameInp')?.focus(); $('#mtgRenameInp')?.select(); }, 20);
+        openRenameBar(spBtn.dataset.spRename, spBtn);
         return;
       }
       if (e.target.id === 'mtgJumpLive') {
@@ -1161,11 +1262,15 @@
       const segId = e.target.dataset?.reassignSeg;
       if (!segId || !state.meeting) return;
       const targetId = state.meeting.id;
-      const updated = await api.reassignSegment(targetId, segId, e.target.value);
-      if (state.selectedId === targetId) {
-        state.meeting = updated;
-        renderSpeakerBar();
-        renderTranscript();
+      try {
+        const updated = await api.reassignSegment(targetId, segId, e.target.value);
+        if (state.selectedId === targetId) {
+          state.meeting = updated;
+          renderSpeakerBar();
+          renderTranscript();
+        }
+      } catch (err) {
+        setStatus('Reassign failed: ' + cleanErr(err), true);
       }
     });
 
@@ -1184,34 +1289,44 @@
       const name = $('#mtgRenameInp').value.trim();
       if (!state.meeting || !spId || !name) return;
       const targetId = state.meeting.id;
-      const updated = await api.renameSpeaker(targetId, spId, name);
-      if (state.selectedId === targetId) {
-        state.meeting = updated;
-        state.renamingSpeakerId = null;
-        renderDetailShell();
+      try {
+        const updated = await api.renameSpeaker(targetId, spId, name);
+        if (state.selectedId === targetId) {
+          state.meeting = updated;
+          closeRenameBar(true);
+          renderDetailShell();
+        }
+        refreshList();
+      } catch (err) {
+        setStatus('Rename failed: ' + cleanErr(err), true);
       }
-      refreshList();
     };
     $('#mtgRenameSave').onclick = commitRename;
     $('#mtgRenameInp').addEventListener('keydown', e => {
       if (e.key === 'Enter') { e.preventDefault(); commitRename(); }
-      if (e.key === 'Escape') { state.renamingSpeakerId = null; renderSpeakerBar(); }
     });
-    $('#mtgRenameCancel').onclick = () => { state.renamingSpeakerId = null; renderSpeakerBar(); };
+    $('#mtgRenameBar').addEventListener('keydown', e => {
+      if (e.key === 'Escape') { e.preventDefault(); closeRenameBar(true); }
+    });
+    $('#mtgRenameCancel').onclick = () => closeRenameBar(true);
 
     $('#mtgMergeBtn').onclick = async () => {
       const srcId = state.renamingSpeakerId;
       const dstId = $('#mtgMergeSel').value;
       if (!state.meeting || !srcId || !dstId) return;
       const targetId = state.meeting.id;
-      const updated = await api.mergeSpeakers(targetId, srcId, dstId);
-      if (state.selectedId === targetId) {
-        state.meeting = updated;
-        state.renamingSpeakerId = null;
-        if (state.speakerFilter === srcId) state.speakerFilter = 'all';
-        renderDetailShell();
+      try {
+        const updated = await api.mergeSpeakers(targetId, srcId, dstId);
+        if (state.selectedId === targetId) {
+          state.meeting = updated;
+          if (state.speakerFilter === srcId) state.speakerFilter = 'all';
+          closeRenameBar(true);
+          renderDetailShell();
+        }
+        refreshList();
+      } catch (err) {
+        setStatus('Merge failed: ' + cleanErr(err), true);
       }
-      refreshList();
     };
 
     // AI Identify Speakers button
@@ -1232,7 +1347,7 @@
           ? `Identified ${res.applied.map(a => `${a.oldName} → ${a.newName}`).join(', ')}`
           : 'No additional speaker names found in transcript.');
       } catch (err) {
-        setStatus('Speaker ID failed: ' + err.message);
+        setStatus('Speaker ID failed: ' + cleanErr(err), true);
       } finally {
         state.identifying = false;
         btn.disabled = false;
@@ -1305,13 +1420,13 @@
         state.active = await api.getState();
         state.pendingPrompt = null;
         state.callEndedHint = null;
-        const stopBtn = $('#mtgStopBtn');
-        if (stopBtn) stopBtn.disabled = false;
+        if (state.stoppingId === ev.meeting.id) state.stoppingId = null;
         renderTopControls();
         if (seq === openSeq) {
           state.selectedId = ev.meeting.id;
           state.meeting = ev.meeting;
           state.leftTab = 'notes';
+          resetMeetingViewState();
           renderDetailShell();
         }
         await refreshList();
@@ -1347,15 +1462,7 @@
           state.meeting.speakers = ev.speakers || state.meeting.speakers;
           renderSpeakerBar();
           renderTranscript();
-          // Update word count in header
-          const words = state.meeting.segments.reduce((a, s) => a + ((s.text.trim().match(/\S+/g) || []).length), 0);
-          $('#mtgMetaLine').textContent = [
-            state.meeting.app,
-            fmtDateShort(state.meeting.createdAt),
-            fmtDurShort(state.active.elapsedSec || state.meeting.durationSec),
-            `${words.toLocaleString()} words`,
-            `${Object.keys(state.meeting.speakers || {}).length} speakers`
-          ].filter(Boolean).join(' · ');
+          renderMetaLine(state.meeting, state.active.elapsedSec || state.meeting.durationSec);
         }
         return;
       }
@@ -1376,11 +1483,11 @@
 
       if (ev.type === 'summarizing') {
         state.active = await api.getState();
-        const stopBtn = $('#mtgStopBtn');
-        if (stopBtn) stopBtn.disabled = false;
+        if (state.stoppingId === ev.meetingId) state.stoppingId = null;
         renderTopControls();
         if (state.meeting && state.meeting.id === ev.meetingId) {
           state.meeting.status = 'summarizing';
+          state.summaryError = null;
           state.leftTab = 'summary';
           renderLeftPane();
         }
@@ -1392,8 +1499,7 @@
       if (ev.type === 'stopped') {
         state.active = await api.getState();
         state.callEndedHint = null;
-        const stopBtn = $('#mtgStopBtn');
-        if (stopBtn) stopBtn.disabled = false;
+        if (!ev.meeting || state.stoppingId === ev.meeting.id) state.stoppingId = null;
         renderTopControls();
         if (ev.meeting) {
           if (state.selectedId === ev.meeting.id || !state.selectedId) {
@@ -1404,8 +1510,10 @@
           }
         }
         if (ev.error) {
-          setStatus('Stop warning: ' + ev.error);
-          if ($('#mtgNotesSaved')) $('#mtgNotesSaved').textContent = 'Save failed';
+          setStatus('Stop warning: ' + cleanErr(ev.error), true);
+          if (ev.saveError && ev.meeting && state.selectedId === ev.meeting.id && $('#mtgNotesSaved')) {
+            $('#mtgNotesSaved').textContent = 'Save failed';
+          }
         } else {
           setStatus('');
         }
@@ -1415,8 +1523,16 @@
 
       if (ev.type === 'meeting_updated') {
         if (state.meeting && ev.meeting && state.meeting.id === ev.meeting.id) {
+          const prev = state.meeting;
+          const sameTranscript = (prev.segments?.length || 0) === (ev.meeting.segments?.length || 0) &&
+            JSON.stringify(prev.speakers || {}) === JSON.stringify(ev.meeting.speakers || {});
           state.meeting = ev.meeting;
-          renderDetailShell();
+          if (sameTranscript) {
+            // Update header, participants, notes, and summary without rebuilding transcript (preserves scroll/selection)
+            renderDetailHeaderAndLeft();
+          } else {
+            renderDetailShell();
+          }
         }
         refreshList();
       }
@@ -1429,8 +1545,17 @@
     wireDomEvents();
     subscribeEvents();
 
-    window.__voxaOnConfigLoaded = () => bindMeetingSettings();
-    bindMeetingSettings();
+    window.__voxaOnConfigLoaded = () => {
+      configLoaded = true;
+      bindMeetingSettings();
+    };
+    if (window.__voxaConfigLoaded) {
+      configLoaded = true;
+      bindMeetingSettings();
+    } else {
+      // Bind UI controls without syncing default un-loaded config to main until boot2 finishes
+      bindMeetingSettings();
+    }
 
     state.active = await api.getState().catch(() => state.active);
     state.pendingPrompt = state.active.pendingPrompt || null;

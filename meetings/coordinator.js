@@ -1374,14 +1374,34 @@ class MeetingCoordinator {
           JSON.stringify(this.session.meeting, null, 2),
           'utf8'
         );
-        let idx = [];
-        try { idx = JSON.parse(fs.readFileSync(this.store.indexPath, 'utf8')); } catch {}
-        if (!Array.isArray(idx)) idx = [];
+        let idx = null;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(this.store.indexPath, 'utf8'));
+          if (Array.isArray(parsed)) idx = parsed;
+        } catch {}
+        if (!idx) {
+          idx = [];
+          try {
+            for (const f of fs.readdirSync(this.store.baseDir)) {
+              if (!f.endsWith('.json') || f === 'index.json') continue;
+              try {
+                idx.push(summarizeForIndex(JSON.parse(fs.readFileSync(path.join(this.store.baseDir, f), 'utf8'))));
+              } catch {}
+            }
+          } catch {}
+        }
         const entry = summarizeForIndex(this.session.meeting);
         const pos = idx.findIndex(x => x.id === entry.id);
         if (pos >= 0) idx[pos] = entry;
         else idx.unshift(entry);
-        fs.writeFileSync(this.store.indexPath, JSON.stringify(idx, null, 2), 'utf8');
+        idx.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        const idxTmp = `${this.store.indexPath}.tmp.${process.pid}`;
+        fs.writeFileSync(idxTmp, JSON.stringify(idx, null, 2), 'utf8');
+        try { fs.renameSync(idxTmp, this.store.indexPath); }
+        catch {
+          fs.writeFileSync(this.store.indexPath, JSON.stringify(idx, null, 2), 'utf8');
+          try { fs.unlinkSync(idxTmp); } catch {}
+        }
       } catch {}
       this.session = null;
     }

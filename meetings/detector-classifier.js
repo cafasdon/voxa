@@ -111,7 +111,8 @@ function classifySnapshot(snap) {
       return {
         app: rule.app,
         title,
-        sessionKey: `${rule.app}::${title.toLowerCase()}`,
+        // Key by app (not mutable window title) so switching chat channels mid-call stays one session
+        sessionKey: `app::${rule.app.toLowerCase()}`,
         reason: 'active_mic_session'
       };
     }
@@ -121,7 +122,7 @@ function classifySnapshot(snap) {
       return {
         app: rule.app,
         title,
-        sessionKey: `${rule.app}::${title.toLowerCase()}`,
+        sessionKey: `app::${rule.app.toLowerCase()}`,
         reason: 'active_call_window_audio'
       };
     }
@@ -139,10 +140,11 @@ function classifySnapshot(snap) {
       if (!rule.re.test(win.title || '')) continue;
       if (hasCap || (hasRen && rule.strongRoom)) {
         const title = cleanMeetingTitle(win.title, rule.app);
+        const roomMatch = title.match(/\b[a-z]{3}-[a-z]{4}-[a-z]{3}\b/i);
         return {
           app: rule.app,
           title,
-          sessionKey: `${rule.app}::${title.toLowerCase()}`,
+          sessionKey: roomMatch ? `browser::${rule.app.toLowerCase()}::${roomMatch[0].toLowerCase()}` : `browser::${rule.app.toLowerCase()}`,
           reason: hasCap ? 'browser_mic_meeting' : 'browser_room_audio'
         };
       }

@@ -482,7 +482,8 @@ class GroqMeetingClient {
   }
 
   async _transcribeLocal(chunk, localCmd) {
-    const rawTokens = parseCommandArgs(localCmd);
+    const rawCmd = String(localCmd || '').trim();
+    const rawTokens = parseCommandArgs(rawCmd);
     if (rawTokens.length === 0) {
       throw new Error('Local Whisper engine is selected, but Local command is empty. Configure it in Settings.');
     }
@@ -493,11 +494,22 @@ class GroqMeetingClient {
       await fs.promises.writeFile(tmpFile, wavBuf, { flag: 'wx' });
       const resolved = rawTokens.map(tok => tok.split('{file}').map(expandEnvVars).join(tmpFile));
       const [exe, ...args] = resolved;
-      const out = await new Promise((resolve, reject) => {
-        cp.execFile(
-          exe,
-          args,
-          { timeout: 120000, windowsHide: true, maxBuffer: 16 * 1024 * 1024, shell: false },
+      const isWinBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(exe);
+      const hasShellOps = /[|&<>]/.test(rawCmd);
+
+      const runViaShellEnv = () => new Promise((resolve, reject) => {
+        // Pass tmpFile via env var so spaces, &, and %VAR% inside tmpFile are never re-expanded or split by cmd.exe
+        const shellCmd = process.platform === 'win32'
+          ? rawCmd.replace(/"\{file\}"|'\{file\}'|\{file\}/g, '"%VOXA_AUDIO_FILE%"')
+          : rawCmd.replace(/"\{file\}"|'\{file\}'|\{file\}/g, '"$VOXA_AUDIO_FILE"');
+        cp.exec(
+          shellCmd,
+          {
+            timeout: 120000,
+            windowsHide: true,
+            maxBuffer: 16 * 1024 * 1024,
+            env: { ...process.env, VOXA_AUDIO_FILE: tmpFile }
+          },
           (err, stdout, stderr) => {
             if (err && !String(stdout || '').trim()) {
               return reject(new Error(redactSecrets(stderr || err.message).slice(0, 200)));
@@ -506,6 +518,26 @@ class GroqMeetingClient {
           }
         );
       });
+
+      const out = (isWinBatch || hasShellOps)
+        ? await runViaShellEnv()
+        : await new Promise((resolve, reject) => {
+            cp.execFile(
+              exe,
+              args,
+              { timeout: 120000, windowsHide: true, maxBuffer: 16 * 1024 * 1024, shell: false },
+              (err, stdout, stderr) => {
+                if (err && (err.code === 'EINVAL' || err.code === 'ENOENT') && process.platform === 'win32') {
+                  runViaShellEnv().then(resolve, reject);
+                  return;
+                }
+                if (err && !String(stdout || '').trim()) {
+                  return reject(new Error(redactSecrets(stderr || err.message).slice(0, 200)));
+                }
+                resolve(stdout || '');
+              }
+            );
+          });
       const text = out.replace(/\[[\d:.\s\->]+\]/g, '').replace(/\s+/g, ' ').trim();
       return {
         language: 'auto',

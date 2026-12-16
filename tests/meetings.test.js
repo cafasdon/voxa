@@ -818,3 +818,271 @@ test('Hardening regressions: short local reply under bleed, 3-speaker clustering
   await assert.rejects(() => reqP, /Cloud Groq AI is disabled|Switched to local/);
   assert.equal(aborted, true, 'abortAll must abort in-flight fetch AbortController');
 });
+
+/* ---------- 10. Final adversarial review regressions (config sync, 2-click delete, .cmd local Whisper, stable detector key, cleanup index) ---------- */
+
+test('Final review regressions: UI config sync, 2-click delete, stopped error label, .cmd local Whisper, stable detector key, cleanup index', async () => {
+  const vm = require('node:vm');
+
+  // 1. UI VM test: config sync fires after __voxaOnConfigLoaded and on engine change; 2-click delete; AI error != Save failed
+  const uiCode = await fs.promises.readFile(path.join(__dirname, '..', 'meetings', 'meetings-ui.js'), 'utf8');
+  const timers = new Set();
+  const intervals = new Set();
+  const elements = new Map();
+  const makeEl = id => {
+    const classes = new Set();
+    const listeners = {};
+    const el = {
+      id,
+      value: '',
+      checked: false,
+      disabled: false,
+      textContent: '',
+      innerHTML: '',
+      title: '',
+      style: {},
+      dataset: {},
+      scrollTop: 0,
+      scrollHeight: 100,
+      clientHeight: 100,
+      offsetTop: 0,
+      offsetWidth: 0,
+      classList: {
+        add: (...cs) => cs.forEach(c => classes.add(c)),
+        remove: (...cs) => cs.forEach(c => classes.delete(c)),
+        toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (force ? classes.add(c) : classes.delete(c))),
+        contains: c => classes.has(c)
+      },
+      setAttribute() {},
+      appendChild() {},
+      focus() {},
+      select() {},
+      click() { if (typeof el.onclick === 'function') el.onclick({ currentTarget: el, target: el, preventDefault() {}, stopPropagation() {} }); },
+      scrollTo() {},
+      querySelectorAll: () => [],
+      addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+      dispatch(type, ev = {}) {
+        for (const fn of listeners[type] || []) fn({ currentTarget: el, target: el, preventDefault() {}, stopPropagation() {}, ...ev });
+      }
+    };
+    return el;
+  };
+  const getEl = sel => {
+    if (!elements.has(sel)) elements.set(sel, makeEl(sel));
+    return elements.get(sel);
+  };
+
+  const syncCalls = [];
+  const deleteCalls = [];
+  let onEventCb = null;
+  const cfgState = {
+    cfg: { engine: 'groq', groqKey: 'gsk_testkey_12345678901234567890', meetingDetect: 'prompt' },
+    dict: []
+  };
+  const meetingA = {
+    id: 'mtg_20261217_010000_aaaa',
+    title: 'Meeting A',
+    notes: 'Initial note',
+    createdAt: Date.now(),
+    durationSec: 12,
+    status: 'ready',
+    segments: [],
+    speakers: { me: { id: 'me', name: 'Me', color: '#58c4ff', segmentCount: 0 } },
+    participants: [],
+    qa: []
+  };
+  let listItems = [{ id: meetingA.id, title: meetingA.title, createdAt: meetingA.createdAt, durationSec: 12, status: 'ready' }];
+  const startCalls = [];
+
+  const sandbox = {
+    console,
+    Date,
+    Math,
+    JSON,
+    Number,
+    String,
+    Array,
+    Object,
+    Set,
+    Map,
+    WeakMap,
+    Promise,
+    RegExp,
+    Error,
+    CSS: { escape: s => String(s) },
+    setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); timers.add(t); return t; },
+    clearTimeout: t => { clearTimeout(t); timers.delete(t); },
+    setInterval: (fn, ms) => { const t = setInterval(fn, ms); intervals.add(t); return t; },
+    clearInterval: t => { clearInterval(t); intervals.delete(t); },
+    navigator: { clipboard: { writeText: async () => {} } },
+    document: {
+      readyState: 'complete',
+      activeElement: null,
+      contains: () => false,
+      querySelector: sel => getEl(sel),
+      querySelectorAll: () => [],
+      createElement: () => makeEl('dyn'),
+      addEventListener() {}
+    },
+    window: {}
+  };
+  sandbox.window = sandbox;
+  sandbox.window.__voxaBridge = { getState: () => cfgState, save() {}, recordUsage() {} };
+  sandbox.window.voxaMeetings = {
+    syncConfig: async (cfg, dict) => { syncCalls.push({ engine: cfg.engine, dictLen: (dict || []).length }); return true; },
+    listDevices: async () => ({ mics: [], renders: [] }),
+    getState: async () => ({ active: false, paused: false, meetingId: null, elapsedSec: 0, pendingChunks: 0, captureDevices: {} }),
+    list: async () => listItems.slice(),
+    get: async id => (id === meetingA.id ? structuredClone(meetingA) : null),
+    delete: async id => { deleteCalls.push(id); listItems = listItems.filter(x => x.id !== id); return true; },
+    updateMeta: async () => { throw new Error('Meeting no longer exists'); },
+    start: async opts => { startCalls.push(opts); return { meeting: null }; },
+    onEvent: cb => { onEventCb = cb; }
+  };
+
+  try {
+    vm.runInNewContext(uiCode, sandbox);
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(syncCalls.length, 0, 'Must not sync unloaded default config before boot2 completes');
+
+    // Boot2 finishes loading config -> triggers syncConfig
+    sandbox.window.__voxaConfigLoaded = true;
+    sandbox.window.__voxaOnConfigLoaded();
+    assert.equal(syncCalls.length, 1, 'Must sync config to main once loaded');
+    assert.equal(syncCalls[0].engine, 'groq');
+
+    // Switching Speech engine to local must immediately sync to main
+    cfgState.cfg.engine = 'local';
+    sandbox.window.__voxaOnConfigChanged();
+    assert.equal(syncCalls.length, 2, 'Privacy switch to local must immediately call api.syncConfig');
+    assert.equal(syncCalls[1].engine, 'local');
+
+    // Low #5: stopped event with AI error (saveError: false) must NOT show "Save failed"
+    getEl('#mtgNotesSaved').textContent = 'Saved';
+    await onEventCb({ type: 'stopped', meeting: meetingA, error: 'Groq rate limit', saveError: false });
+    assert.equal(getEl('#mtgNotesSaved').textContent, 'Saved', 'AI summary error must not mark notes as Save failed');
+    await onEventCb({ type: 'stopped', meeting: meetingA, error: 'ENOSPC', saveError: true });
+    assert.equal(getEl('#mtgNotesSaved').textContent, 'Save failed', 'Actual save error must mark notes as Save failed');
+
+    // Medium #2 & Low #10: first delete click arms Confirm? without deleting; second click deletes & cancels armed notes timer
+    getEl('#mtgNotesArea').oninput({ target: { value: 'unsaved note before delete' } });
+    const delBtn = { dataset: { delMtg: meetingA.id } };
+    const mkClickEv = () => ({ target: { closest: sel => (sel === '[data-del-mtg]' ? delBtn : null) }, stopPropagation() {} });
+    getEl('#mtgList').dispatch('click', mkClickEv());
+    assert.equal(deleteCalls.length, 0, 'First click on delete must arm confirmation without deleting');
+    assert.match(getEl('#mtgList').innerHTML, /Confirm\?/);
+    getEl('#mtgList').dispatch('click', mkClickEv());
+    await new Promise(r => setTimeout(r, 20));
+    assert.deepEqual(deleteCalls, [meetingA.id], 'Second click must delete the meeting');
+
+    // Starting a new meeting right after deleting must NOT wedge on the deleted meeting's pending notes job
+    getEl('#mtgStartBtn').click();
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(startCalls.length, 1, 'Start button must still work after deleting a meeting with pending notes');
+  } finally {
+    for (const t of timers) clearTimeout(t);
+    for (const t of intervals) clearInterval(t);
+  }
+
+  // 2. Medium #3: Local Whisper .cmd wrapper in a path with spaces & '&', plus shell pipe command
+  if (process.platform === 'win32') {
+    const tmpBase = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'voxa cmd & test-'));
+    try {
+      const cmdPath = path.join(tmpBase, 'fakewhisper.cmd');
+      await fs.promises.writeFile(
+        cmdPath,
+        '@echo off\r\nif not exist "%~1" exit /b 2\r\necho [00:00.000 --^> 00:01.000] Local batch works\r\n',
+        'utf8'
+      );
+      const localClient = new GroqMeetingClient({
+        getConfig: () => ({ engine: 'local', localCmd: `"${cmdPath}" {file}`, lang: 'en' })
+      });
+      const res = await localClient.transcribeChunk({ id: 'cmd1', pcm: new Int16Array(16000), durationSec: 1, rms: 0.1 });
+      assert.equal(res.segments[0]?.text, 'Local batch works', 'Windows .cmd Local Whisper command must execute cleanly without EINVAL');
+
+      const pipeClient = new GroqMeetingClient({
+        getConfig: () => ({ engine: 'local', localCmd: `if exist {file} echo [00:00] Pipe output | findstr Pipe`, lang: 'en' })
+      });
+      const pipeRes = await pipeClient.transcribeChunk({ id: 'pipe1', pcm: new Int16Array(16000), durationSec: 1, rms: 0.1 });
+      assert.equal(pipeRes.segments[0]?.text, 'Pipe output', 'Shell pipe Local Whisper command must still work');
+    } finally {
+      await fs.promises.rm(tmpBase, { recursive: true, force: true });
+    }
+  }
+
+  // 3. Medium #4: Detector sessionKey stays stable across mid-call channel/title changes
+  const tracker = new MeetingDetectionTracker();
+  const makeDiscordSnap = title => ({
+    capture: [{ pid: 201, name: 'discord' }],
+    render: [{ pid: 201, name: 'discord' }],
+    windows: [{ pid: 201, name: 'discord', title }]
+  });
+  assert.equal(tracker.update(makeDiscordSnap('#general | Team - Discord')), null);
+  const detEv = tracker.update(makeDiscordSnap('#general | Team - Discord'));
+  assert.ok(detEv && detEv.type === 'detected');
+  const origKey = detEv.meeting.sessionKey;
+  assert.equal(origKey, 'app::discord');
+
+  // Dismiss and switch channels inside Discord -> must NOT re-prompt
+  tracker.dismiss(origKey);
+  assert.equal(tracker.update(makeDiscordSnap('#random | Team - Discord')), null);
+  assert.equal(tracker.update(makeDiscordSnap('#random | Team - Discord')), null);
+
+  // End the call (10 empty scans) -> ended event must carry the SAME sessionKey
+  let endedEv = null;
+  for (let i = 0; i < 10; i++) {
+    const out = tracker.update({ capture: [], render: [], windows: [] });
+    if (out) endedEv = out;
+  }
+  assert.ok(endedEv && endedEv.type === 'ended');
+  assert.equal(endedEv.meeting.sessionKey, origKey, 'Ended sessionKey must match original detected sessionKey');
+
+  // 4. Low #8: coordinator.cleanup() with a corrupt index.json must rebuild from disk and keep existing meetings
+  const Module = require('module');
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'voxa-cleanup-idx-'));
+  const origLoad = Module._load;
+  Module._load = function (req) {
+    if (req === 'electron') {
+      return {
+        ipcMain: { handle() {}, on() {}, removeListener() {} },
+        dialog: { showSaveDialog: async () => ({ canceled: true }) },
+        BrowserWindow: class { destroy() {} isDestroyed() { return false; } },
+        screen: { getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }) }
+      };
+    }
+    return origLoad.apply(this, arguments);
+  };
+  try {
+    delete require.cache[require.resolve('../meetings/coordinator')];
+    const { MeetingCoordinator } = require('../meetings/coordinator');
+    const meetingsDir = path.join(tmpDir, 'meetings');
+    await fs.promises.mkdir(meetingsDir, { recursive: true });
+    const existingId = 'mtg_20261216_120000_keep';
+    await fs.promises.writeFile(
+      path.join(meetingsDir, `${existingId}.json`),
+      JSON.stringify({ id: existingId, title: 'Existing Meeting', createdAt: 1000, durationSec: 60, status: 'ready', segments: [] }),
+      'utf8'
+    );
+    await fs.promises.writeFile(path.join(meetingsDir, 'index.json'), '{corrupt json', 'utf8');
+
+    const coord = new MeetingCoordinator({ voxaDir: tmpDir, meetingsDir });
+    const liveId = 'mtg_20261217_010000_live';
+    coord.session = {
+      meeting: { id: liveId, title: 'Live Meeting', createdAt: 2000, durationSec: 5, status: 'recording', segments: [] },
+      chunkQueue: [],
+      accumulatedSec: 5,
+      resumedAt: null,
+      paused: true
+    };
+    coord.cleanup();
+
+    const idxAfter = JSON.parse(await fs.promises.readFile(path.join(meetingsDir, 'index.json'), 'utf8'));
+    const ids = idxAfter.map(x => x.id).sort();
+    assert.deepEqual(ids, [existingId, liveId], 'cleanup() must preserve existing meetings when index.json is corrupt');
+    const files = await fs.promises.readdir(meetingsDir);
+    assert.equal(files.some(f => f.includes('.tmp.')), false, 'cleanup() must leave no temporary index file behind');
+  } finally {
+    Module._load = origLoad;
+    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+  }
+});
