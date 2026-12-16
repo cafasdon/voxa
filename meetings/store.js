@@ -178,7 +178,22 @@ class MeetingStore {
     const payload = JSON.stringify(data, null, 2);
     try {
       await fs.promises.writeFile(tmp, payload, 'utf8');
-      await fs.promises.rename(tmp, filePath);
+      let lastErr = null;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        try {
+          await fs.promises.rename(tmp, filePath);
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (attempt < 5 && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES')) {
+            await new Promise(r => setTimeout(r, 20 * (attempt + 1)));
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (lastErr) throw lastErr;
     } catch (err) {
       await fs.promises.rm(tmp, { force: true }).catch(() => {});
       throw err;
@@ -227,9 +242,11 @@ class MeetingStore {
   }
 
   async rebuildIndex() {
-    const items = await this._scanMeetingsFromDisk();
-    await this._enqueueWrite('__index__', () => this._atomicWriteJson(this.indexPath, items));
-    return items;
+    return this._enqueueWrite('__index__', async () => {
+      const items = await this._scanMeetingsFromDisk();
+      await this._atomicWriteJson(this.indexPath, items);
+      return items;
+    });
   }
 
   async getMeeting(id) {

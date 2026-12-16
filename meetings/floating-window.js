@@ -19,11 +19,11 @@ class FloatingMeetingWindow {
 
   _ensureWindow() {
     if (this.win && !this.win.isDestroyed()) return this.win;
-    const workArea = screen.getPrimaryDisplay().workArea;
-    const width = 376;
-    const height = 58;
+    const workArea = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+    const width = 448;
+    const height = 82;
     const x = Math.round(workArea.x + (workArea.width - width) / 2);
-    const y = workArea.y + 14;
+    const y = workArea.y + 8;
 
     this.win = new BrowserWindow({
       width,
@@ -94,6 +94,26 @@ class FloatingMeetingWindow {
     });
   }
 
+  _ensureVisibleOnScreen(win) {
+    try {
+      const b = win.getBounds();
+      const disp = screen.getDisplayMatching(b);
+      const wa = disp.workArea;
+      const intersects =
+        b.x + b.width > wa.x + 24 &&
+        b.x < wa.x + wa.width - 24 &&
+        b.y + b.height > wa.y + 16 &&
+        b.y < wa.y + wa.height - 16;
+      if (!intersects) {
+        const curWa = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+        win.setPosition(
+          Math.round(curWa.x + (curWa.width - b.width) / 2),
+          curWa.y + 8
+        );
+      }
+    } catch {}
+  }
+
   update(state) {
     this.lastState = state || { mode: 'hidden' };
     if (this.lastState.mode === 'hidden') {
@@ -105,17 +125,12 @@ class FloatingMeetingWindow {
       return;
     }
     const win = this._ensureWindow();
-    const wantWidth = (this.lastState.mode === 'prompt' || this.lastState.mode === 'call_ended') ? 392 : 344;
-    const bounds = win.getBounds();
-    if (bounds.width !== wantWidth) {
-      const center = bounds.x + Math.round(bounds.width / 2);
-      win.setBounds({ x: Math.round(center - wantWidth / 2), y: bounds.y, width: wantWidth, height: 58 });
-    }
     this._pushState(this.lastState);
     if (!win.isVisible()) {
+      this._ensureVisibleOnScreen(win);
       win.showInactive();
+      win.setContentProtection(this.hideFromShare);
     }
-    win.setContentProtection(this.hideFromShare);
   }
 
   hide() {

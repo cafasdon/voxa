@@ -9,7 +9,17 @@ Click the link, then download **Voxa-Windows.zip** under *Assets*.
 
 ## Features
 
-Hold to talk · Hands-free (double-tap to lock) · Auto clean-up · Backtrack ("2, actually 3") · Smart lists · Voice commands ("new line", "press enter") · Command Mode ("Hey Voxa, make this formal") · Styles · Dictionary · Snippets · Any language · Mic picker · Usage bar
+Hold to talk · Hands-free (double-tap to lock) · Auto clean-up · Backtrack ("2, actually 3") · Smart lists · Voice commands ("new line", "press enter") · Command Mode ("Hey Voxa, make this formal") · Styles · Dictionary · Snippets · Any language · Mic picker · Usage bar · **Meeting Recorder & Notetaker**
+
+## Meeting Notetaker
+
+Record any call on Windows (Teams, Zoom, Google Meet, Discord, Slack, Webex, or browser meetings) at $0 cost using your own Groq API key:
+
+- **Dual-channel Windows WASAPI capture:** simultaneously records your microphone and system audio loopback (including both Multimedia and Communications defaults) with zero external installs.
+- **Unlimited duration live transcription:** adaptive VAD chunking with echo/bleed suppression and Groq `whisper-large-v3-turbo` (`verbose_json`) streams timestamped lines into the **Meetings** tab without triggering dictation paste.
+- **Speaker identification:** deterministic **Me** vs **Remote** separation, local voiceprint clustering across remote callers, automatic AI name inference from introductions/participant lists, and one-click inline speaker rename & merge.
+- **Wispr Flow–style UX:** optional auto-detection when a call starts (prompt / auto / manual), floating meeting indicator hidden from screen shares (`WDA_EXCLUDEFROMCAPTURE`), side-by-side live notepad, structured post-meeting AI summary (`openai/gpt-oss-120b`), and **Ask this meeting** Q&A with clickable timestamp jumps.
+- **Local storage & export:** meetings save locally under `~/.voxa/meetings/` (separate from `voxa-data.json`), with full-text search, one-click Copy Summary / Transcript / Markdown, and `.md` export.
 
 ## Setup (2 minutes)
 

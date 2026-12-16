@@ -80,8 +80,8 @@ function detectBleed(micFrame, sysHistory, opts = {}) {
     return { isBleed: false, correlation: 0, micRms, sysRms: 0 };
   }
 
-  // System energy over the recent acoustic echo window (last n + 640 samples)
-  const winStart = Math.max(0, sysLen - n - 640);
+  // System energy over the full acoustic echo window (aligned with maxLagSamples)
+  const winStart = Math.max(0, sysLen - n - maxLagSamples);
   const sysRms = computeRms(sysHistory, winStart, sysLen);
 
   // If system track is quiet, mic cannot be bleed
@@ -401,16 +401,16 @@ function extractVoiceFingerprint(samples, sampleRate = SAMPLE_RATE) {
   for (let k = 0; k < NUM_MFCC; k++) {
     const mean = mfccSum[k] / activeFrames;
     const variance = Math.max(0, mfccSq[k] / activeFrames - mean * mean);
-    // Cepstral weighting: mean MFCCs are strongest speaker cue
-    vec[k] = mean * 0.45;
-    vec[NUM_MFCC + k] = Math.sqrt(variance) * 0.18;
+    // Cepstral weighting: dampen phoneme-sensitive c1, keep c2..c12 as primary speaker cue
+    vec[k] = mean * (k === 0 ? 0.225 : 0.45);
+    vec[NUM_MFCC + k] = Math.sqrt(variance) * 0.055;
   }
 
   const pitchMean = voicedFrames >= 3 ? pitchLogSum / voicedFrames : 0;
   const pitchVar = voicedFrames >= 3 ? Math.max(0, pitchLogSq / voicedFrames - pitchMean * pitchMean) : 0;
   // Pitch is a major speaker differentiator (e.g. male ~110Hz vs female ~210Hz)
-  vec[NUM_MFCC * 2] = pitchMean * 2.4;
-  vec[NUM_MFCC * 2 + 1] = Math.sqrt(pitchVar) * 0.8;
+  vec[NUM_MFCC * 2] = pitchMean * 3.6;
+  vec[NUM_MFCC * 2 + 1] = Math.sqrt(pitchVar) * 0.25;
   vec[NUM_MFCC * 2 + 2] = (centroidSum / activeFrames) * 1.4;
   vec[NUM_MFCC * 2 + 3] = (balanceSum / activeFrames) * 0.35;
 

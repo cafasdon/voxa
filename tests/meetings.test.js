@@ -540,10 +540,15 @@ test('MeetingCoordinator merges speakers, preserves concurrent edits during Ask,
         BrowserWindow: class {
           constructor() { this.webContents = { once() {}, send() {} }; }
           setAlwaysOnTop() {} setVisibleOnAllWorkspaces() {} setContentProtection() {} setMenu() {}
-          on() {} loadFile() {} getBounds() { return { x: 0, y: 0, width: 344, height: 58 }; } setBounds() {}
+          on() {} loadFile() {} getBounds() { return { x: 0, y: 0, width: 448, height: 82 }; } setBounds() {} setPosition() {}
           isVisible() { return false; } showInactive() {} hide() {} destroy() {} isDestroyed() { return false; }
         },
-        screen: { getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }) }
+        screen: {
+          getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
+          getCursorScreenPoint: () => ({ x: 500, y: 500 }),
+          getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
+          getDisplayMatching: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } })
+        }
       };
     }
     return origLoad.apply(this, arguments);
@@ -668,10 +673,15 @@ test('Round 2 regressions: mid-queue privacy switch, concurrent title+notes, coa
         BrowserWindow: class {
           constructor() { this.webContents = { once() {}, send() {} }; }
           setAlwaysOnTop() {} setVisibleOnAllWorkspaces() {} setContentProtection() {} setMenu() {}
-          on() {} loadFile() {} getBounds() { return { x: 0, y: 0, width: 344, height: 58 }; } setBounds() {}
+          on() {} loadFile() {} getBounds() { return { x: 0, y: 0, width: 448, height: 82 }; } setBounds() {} setPosition() {}
           isVisible() { return false; } showInactive() {} hide() {} destroy() {} isDestroyed() { return false; }
         },
-        screen: { getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }) }
+        screen: {
+          getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
+          getCursorScreenPoint: () => ({ x: 500, y: 500 }),
+          getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
+          getDisplayMatching: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } })
+        }
       };
     }
     return origLoad.apply(this, arguments);
@@ -743,4 +753,68 @@ test('Round 2 regressions: mid-queue privacy switch, concurrent title+notes, coa
     Module._load = origLoad;
     await fs.promises.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+/* ---------- 9. Hardening regression tests (short-reply bleed, 3-voice diarizer, abortAll, redaction, reserved filenames) ---------- */
+
+test('Hardening regressions: short local reply under bleed, 3-speaker clustering, abortAll, secret redaction', async () => {
+  // 1. Short 0.8s local reply followed 0.2s later by remote bleed must NOT be dropped by bleed-hangover
+  const chunker = new DualTrackChunker({ bleedSuppression: true });
+  const chunks = [];
+  chunker.on('chunk', c => chunks.push(c));
+  const localReply = synthVoice(0.8, { f0: 118, formants: [450, 1250, 2400], amp: 0.36 });
+  const remoteResp = synthVoice(3.0, { f0: 215, formants: [720, 2150, 3050], amp: 0.42 });
+  const sil02 = new Int16Array(Math.round(0.2 * SAMPLE_RATE));
+  const totalLen = localReply.length + sil02.length + remoteResp.length;
+  const micTrack = new Int16Array(totalLen);
+  const sysTrack = new Int16Array(totalLen);
+  micTrack.set(localReply, 0);
+  const remStart = localReply.length + sil02.length;
+  sysTrack.set(remoteResp, remStart);
+  // 30% delayed speaker bleed (25ms = 400 samples) into mic during remote response
+  for (let i = 400; i < remoteResp.length; i++) {
+    micTrack[remStart + i] = Math.round(remoteResp[i - 400] * 0.30);
+  }
+  for (let i = 0; i + FRAME_SAMPLES <= totalLen; i += FRAME_SAMPLES) {
+    chunker.pushFrame(micTrack.subarray(i, i + FRAME_SAMPLES), sysTrack.subarray(i, i + FRAME_SAMPLES));
+  }
+  chunker.flush();
+  assert.equal(chunks.filter(c => c.track === 'mic').length, 1, 'Short 0.8s local reply must survive trailing remote bleed');
+  assert.equal(chunks.filter(c => c.track === 'sys').length, 1);
+
+  // 2. Three distinct remote voices (male1, male2, female) separate cleanly
+  const diarizer = new MeetingDiarizer({ meName: 'Don' });
+  const m1 = synthVoice(2.4, { f0: 110, formants: [450, 1250, 2400], amp: 0.35 });
+  const m2 = synthVoice(2.4, { f0: 155, formants: [380, 1950, 2850], amp: 0.35 });
+  const f1 = synthVoice(2.4, { f0: 230, formants: [780, 2250, 3200], amp: 0.35 });
+  const t1 = diarizer.assignTurn({ track: 'sys', pcm: m1, startSec: 0, endSec: 2.4 });
+  const t2 = diarizer.assignTurn({ track: 'sys', pcm: m2, startSec: 3.5, endSec: 5.9 });
+  const t3 = diarizer.assignTurn({ track: 'sys', pcm: f1, startSec: 7.0, endSec: 9.4 });
+  const t4 = diarizer.assignTurn({ track: 'sys', pcm: m1, startSec: 10.5, endSec: 12.9 });
+  assert.deepEqual([t1, t2, t3, t4], ['remote_1', 'remote_2', 'remote_3', 'remote_1']);
+
+  // 3. abortAll cancels in-flight Groq request immediately & redacts leaked Bearer/gsk_ secrets
+  const { redactSecrets } = require('../meetings/groq-client');
+  assert.equal(redactSecrets('Invalid Bearer gsk_secret123456789012345678'), 'Invalid Bearer [REDACTED]');
+  assert.equal(redactSecrets('Key gsk_secret123456789012345678 failed'), 'Key gsk_[REDACTED] failed');
+
+  let aborted = false;
+  let cfg = { engine: 'groq', groqKey: 'gsk_testkey_12345678901234567890', lang: 'en' };
+  const client = new GroqMeetingClient({
+    getConfig: () => cfg,
+    fetchImpl: (_, init) => new Promise((__, reject) => {
+      init.signal.addEventListener('abort', () => {
+        aborted = true;
+        const e = new Error('aborted');
+        e.name = 'AbortError';
+        reject(e);
+      });
+    })
+  });
+  const reqP = client.transcribeChunk({ id: 'a1', pcm: new Int16Array(16000), durationSec: 1, rms: 0.1 });
+  await new Promise(r => setTimeout(r, 15));
+  cfg.engine = 'local';
+  client.abortAll('Switched to local');
+  await assert.rejects(() => reqP, /Cloud Groq AI is disabled|Switched to local/);
+  assert.equal(aborted, true, 'abortAll must abort in-flight fetch AbortController');
 });

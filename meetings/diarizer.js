@@ -28,8 +28,8 @@ class MeetingDiarizer {
   constructor(opts = {}) {
     this.meName = (opts.meName || 'Me').trim() || 'Me';
     this.maxRemoteSpeakers = opts.maxRemoteSpeakers || 10;
-    this.sameSpeakerThreshold = opts.sameSpeakerThreshold ?? 0.78;
-    this.continuityThreshold = opts.continuityThreshold ?? 0.68;
+    this.sameSpeakerThreshold = opts.sameSpeakerThreshold ?? 0.74;
+    this.continuityThreshold = opts.continuityThreshold ?? 0.66;
     this.speakers = {
       me: {
         id: 'me',
@@ -40,7 +40,7 @@ class MeetingDiarizer {
         segmentCount: 0
       }
     };
-    this._centroids = new Map(); // speakerId -> { vec: Float32Array, count: number }
+    this._centroids = new Map(); // speakerId -> { vec: Float32Array, weight: number }
     this._remoteSeq = 0;
     this._lastRemoteSpeakerId = null;
     this._lastRemoteEndSec = -999;
@@ -69,7 +69,7 @@ class MeetingDiarizer {
 
     // First remote speaker ever
     if (this._remoteSeq === 0) {
-      const id = this._createRemoteSpeaker(vec);
+      const id = this._createRemoteSpeaker(vec, durationSec);
       this.speakers[id].segmentCount++;
       this._lastRemoteSpeakerId = id;
       this._lastRemoteEndSec = endSec;
@@ -97,17 +97,17 @@ class MeetingDiarizer {
       }
     }
 
-    // Slight continuity bias if continuing right after the same speaker (< 1.4s pause)
-    const isImmediateContinuation = bestId && bestId === this._lastRemoteSpeakerId && gapSec >= -0.5 && gapSec < 1.4;
+    // Slight continuity bias if continuing right after the same speaker (< 0.6s pause)
+    const isImmediateContinuation = bestId && bestId === this._lastRemoteSpeakerId && gapSec >= -0.5 && gapSec < 0.6;
     const threshold = isImmediateContinuation ? this.continuityThreshold : this.sameSpeakerThreshold;
 
     let chosenId;
     const canCreateNew = this._centroids.size < this.maxRemoteSpeakers && durationSec >= 1.1;
     if (bestId && (bestSim >= threshold || !canCreateNew)) {
       chosenId = bestId;
-      this._updateCentroid(chosenId, vec);
+      this._updateCentroid(chosenId, vec, durationSec);
     } else {
-      chosenId = this._createRemoteSpeaker(vec);
+      chosenId = this._createRemoteSpeaker(vec, durationSec);
     }
 
     this.speakers[chosenId].segmentCount++;
@@ -224,16 +224,16 @@ class MeetingDiarizer {
     const srcC = this._centroids.get(sourceId);
     const dstC = this._centroids.get(targetId);
     if (srcC && dstC) {
-      const total = srcC.count + dstC.count;
+      const total = srcC.weight + dstC.weight;
       const merged = new Float32Array(dstC.vec.length);
       let normSq = 0;
       for (let i = 0; i < merged.length; i++) {
-        merged[i] = (dstC.vec[i] * dstC.count + srcC.vec[i] * srcC.count) / total;
+        merged[i] = (dstC.vec[i] * dstC.weight + srcC.vec[i] * srcC.weight) / total;
         normSq += merged[i] * merged[i];
       }
       const norm = Math.sqrt(normSq) || 1;
       for (let i = 0; i < merged.length; i++) merged[i] /= norm;
-      this._centroids.set(targetId, { vec: merged, count: total });
+      this._centroids.set(targetId, { vec: merged, weight: total });
     } else if (srcC && !dstC && targetId !== 'me') {
       this._centroids.set(targetId, srcC);
     }
@@ -245,7 +245,7 @@ class MeetingDiarizer {
     return true;
   }
 
-  _createRemoteSpeaker(vec) {
+  _createRemoteSpeaker(vec, durationSec = 1) {
     this._remoteSeq++;
     const id = `remote_${this._remoteSeq}`;
     const color = REMOTE_COLORS[(this._remoteSeq - 1) % REMOTE_COLORS.length];
@@ -258,18 +258,19 @@ class MeetingDiarizer {
       segmentCount: 0
     };
     if (vec) {
-      this._centroids.set(id, { vec: new Float32Array(vec), count: 1 });
+      this._centroids.set(id, { vec: new Float32Array(vec), weight: Math.max(0.5, durationSec) });
     }
     return id;
   }
 
-  _updateCentroid(id, vec) {
+  _updateCentroid(id, vec, durationSec = 1) {
+    const w = Math.max(0.5, durationSec);
     const existing = this._centroids.get(id);
     if (!existing) {
-      this._centroids.set(id, { vec: new Float32Array(vec), count: 1 });
+      this._centroids.set(id, { vec: new Float32Array(vec), weight: w });
       return;
     }
-    const alpha = Math.max(0.08, 1 / (existing.count + 1));
+    const alpha = Math.max(0.08, Math.min(0.5, w / (existing.weight + w)));
     let normSq = 0;
     for (let i = 0; i < existing.vec.length; i++) {
       existing.vec[i] = existing.vec[i] * (1 - alpha) + vec[i] * alpha;
@@ -277,7 +278,7 @@ class MeetingDiarizer {
     }
     const norm = Math.sqrt(normSq) || 1;
     for (let i = 0; i < existing.vec.length; i++) existing.vec[i] /= norm;
-    existing.count++;
+    existing.weight += w;
   }
 }
 

@@ -4,6 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const cp = require('child_process');
+const crypto = require('crypto');
 const { pcm16ToWav } = require('./audio-dsp');
 
 const GROQ_BASE = 'https://api.groq.com/openai/v1';
@@ -25,8 +26,91 @@ const HALLUCINATION_PATTERNS = [
   /^legendas?\b/i
 ];
 
-function sleep(ms) {
-  return new Promise(r => setTimeout(r, ms));
+function redactSecrets(s) {
+  return String(s || '')
+    .replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]')
+    .replace(/gsk_[A-Za-z0-9_\-]+/g, 'gsk_[REDACTED]');
+}
+
+function parseCommandArgs(cmdStr) {
+  const s = String(cmdStr || '');
+  const args = [];
+  let cur = '';
+  let quote = null;
+  let hasToken = false;
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === '\\') {
+        let j = i;
+        while (j < s.length && s[j] === '\\') j++;
+        if (j < s.length && s[j] === quote) {
+          const bsCount = j - i;
+          cur += '\\'.repeat(Math.floor(bsCount / 2));
+          if (bsCount % 2 === 1) {
+            cur += quote;
+          } else {
+            quote = null;
+          }
+          i = j;
+          continue;
+        }
+        cur += s.slice(i, j);
+        i = j - 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
+      cur += ch;
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        args.push(cur);
+        cur = '';
+        hasToken = false;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+
+    cur += ch;
+    hasToken = true;
+  }
+
+  if (hasToken) args.push(cur);
+  return args;
+}
+
+function expandEnvVars(str) {
+  return String(str).replace(/%([A-Za-z_][A-Za-z0-9_()-]*)%/g, (full, name) => {
+    if (process.env[name] !== undefined) return process.env[name];
+    const upper = name.toUpperCase();
+    for (const k of Object.keys(process.env)) {
+      if (k.toUpperCase() === upper && process.env[k] !== undefined) {
+        return process.env[k];
+      }
+    }
+    return full;
+  });
+}
+
+function formatMeetingDate(ts) {
+  const d = new Date(ts || Date.now());
+  const valid = Number.isNaN(d.getTime()) ? new Date() : d;
+  const pad = n => String(n).padStart(2, '0');
+  const ymd = `${valid.getFullYear()}-${pad(valid.getMonth() + 1)}-${pad(valid.getDate())}`;
+  const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  return `${ymd} (${weekdays[valid.getDay()]})`;
 }
 
 function formatTimestamp(sec) {
@@ -161,6 +245,46 @@ class GroqMeetingClient {
     this._drainTimer = null;
     this._localInFlight = 0;
     this._localQueue = [];
+    this._activeControllers = new Set();
+    this._activeSleeps = new Set();
+    this._abortGeneration = 0;
+    this._lastAbortReason = '';
+  }
+
+  _sleep(ms) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this._activeSleeps.delete(cancel);
+        resolve();
+      }, ms);
+      const cancel = err => {
+        clearTimeout(timer);
+        this._activeSleeps.delete(cancel);
+        reject(err);
+      };
+      this._activeSleeps.add(cancel);
+    });
+  }
+
+  abortAll(reason = 'Cloud Groq AI disabled') {
+    this._abortGeneration++;
+    this._lastAbortReason = reason;
+    if (this._drainTimer) {
+      clearTimeout(this._drainTimer);
+      this._drainTimer = null;
+    }
+    const err = new Error(reason);
+    err._abortedAll = true;
+    const pending = this._queue.splice(0);
+    for (const item of pending) {
+      item.reject(err);
+    }
+    for (const ac of [...this._activeControllers]) {
+      try { ac.abort(err); } catch {}
+    }
+    for (const cancel of [...this._activeSleeps]) {
+      try { cancel(err); } catch {}
+    }
   }
 
   _requireKey() {
@@ -252,12 +376,16 @@ class GroqMeetingClient {
     const wavBuf = pcm16ToWav(chunk.pcm);
     const hint = String(opts.prompt || '').trim().slice(0, 500);
     const lang = cfg.lang && cfg.lang !== 'auto' ? cfg.lang : '';
+    const gen = this._abortGeneration;
 
     return this._schedule(async () => {
       let lastErr = null;
       for (let attempt = 0; attempt < 4; attempt++) {
         // Re-verify privacy/engine mode right before EVERY network attempt & retry
         const apiKey = this._requireKey();
+        if (gen !== this._abortGeneration) {
+          throw new Error(this._lastAbortReason || 'Cloud Groq AI disabled');
+        }
         try {
           const form = new FormData();
           form.append('file', new Blob([wavBuf], { type: 'audio/wav' }), `${chunk.id || 'chunk'}.wav`);
@@ -269,6 +397,7 @@ class GroqMeetingClient {
           if (hint) form.append('prompt', hint);
 
           const ac = new AbortController();
+          this._activeControllers.add(ac);
           const timer = setTimeout(() => ac.abort(), opts.timeoutMs || 45000);
           let res;
           let bodyText = '';
@@ -284,20 +413,21 @@ class GroqMeetingClient {
             }
           } finally {
             clearTimeout(timer);
+            this._activeControllers.delete(ac);
           }
 
           if (res.status === 429) {
             const ra = parseFloat(res.headers?.get?.('retry-after') || '0');
             const waitMs = Math.min(30000, Math.max(1500, (ra > 0 ? ra * 1000 : 2500 * Math.pow(2, attempt))));
             this.onStatus(`Groq rate limit — retrying in ${Math.ceil(waitMs / 1000)}s…`);
-            await sleep(waitMs);
+            await this._sleep(waitMs);
             continue;
           }
 
           if (!res.ok) {
-            const msg = bodyText.slice(0, 220) || `HTTP ${res.status}`;
+            const msg = redactSecrets(bodyText).slice(0, 220) || `HTTP ${res.status}`;
             if (res.status >= 500 && attempt < 3) {
-              await sleep(1200 * (attempt + 1));
+              await this._sleep(1200 * (attempt + 1));
               continue;
             }
             throw new Error(`Groq Whisper error (${res.status}): ${msg}`);
@@ -330,9 +460,18 @@ class GroqMeetingClient {
             segments: cleanSegs
           };
         } catch (err) {
+          this._requireKey();
+          if (gen !== this._abortGeneration) {
+            throw err && err._abortedAll ? err : new Error(this._lastAbortReason || 'Cloud Groq AI disabled');
+          }
           lastErr = err;
           if (attempt < 3 && (err.name === 'AbortError' || /fetch|network|ECONN|ETIMEDOUT/i.test(String(err.message)))) {
-            await sleep(1200 * (attempt + 1));
+            try {
+              await this._sleep(1200 * (attempt + 1));
+            } catch (sleepErr) {
+              this._requireKey();
+              throw sleepErr;
+            }
             continue;
           }
           break;
@@ -343,15 +482,29 @@ class GroqMeetingClient {
   }
 
   async _transcribeLocal(chunk, localCmd) {
-    const tmpFile = path.join(os.tmpdir(), `voxa-mtg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.wav`);
+    const rawTokens = parseCommandArgs(localCmd);
+    if (rawTokens.length === 0) {
+      throw new Error('Local Whisper engine is selected, but Local command is empty. Configure it in Settings.');
+    }
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'voxa-mtg-'));
+    const tmpFile = path.join(tmpDir, `${crypto.randomBytes(8).toString('hex')}.wav`);
     try {
-      await fs.promises.writeFile(tmpFile, pcm16ToWav(chunk.pcm));
-      const cmd = localCmd.split('{file}').join(tmpFile);
+      const wavBuf = pcm16ToWav(chunk.pcm);
+      await fs.promises.writeFile(tmpFile, wavBuf, { flag: 'wx' });
+      const resolved = rawTokens.map(tok => tok.split('{file}').map(expandEnvVars).join(tmpFile));
+      const [exe, ...args] = resolved;
       const out = await new Promise((resolve, reject) => {
-        cp.exec(cmd, { timeout: 120000, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
-          if (err && !stdout.trim()) return reject(new Error((stderr || err.message).slice(0, 200)));
-          resolve(stdout);
-        });
+        cp.execFile(
+          exe,
+          args,
+          { timeout: 120000, windowsHide: true, maxBuffer: 16 * 1024 * 1024, shell: false },
+          (err, stdout, stderr) => {
+            if (err && !String(stdout || '').trim()) {
+              return reject(new Error(redactSecrets(stderr || err.message).slice(0, 200)));
+            }
+            resolve(stdout || '');
+          }
+        );
       });
       const text = out.replace(/\[[\d:.\s\->]+\]/g, '').replace(/\s+/g, ' ').trim();
       return {
@@ -360,7 +513,7 @@ class GroqMeetingClient {
         segments: text ? [{ start: 0, end: chunk.durationSec, text }] : []
       };
     } finally {
-      await fs.promises.rm(tmpFile, { force: true }).catch(() => {});
+      await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 
@@ -372,12 +525,16 @@ class GroqMeetingClient {
     const models = opts.model
       ? [opts.model, opts.fallbackModel].filter(Boolean)
       : [SUMMARY_MODEL, FAST_MODEL];
+    const gen = this._abortGeneration;
 
     let lastErr = null;
     for (const model of models) {
       for (let attempt = 0; attempt < 3; attempt++) {
         // Re-verify privacy/engine mode right before EVERY network attempt & retry
         const apiKey = this._requireKey();
+        if (gen !== this._abortGeneration) {
+          throw new Error(this._lastAbortReason || 'Cloud Groq AI disabled');
+        }
         try {
           const payload = {
             model,
@@ -387,6 +544,7 @@ class GroqMeetingClient {
             messages
           };
           const ac = new AbortController();
+          this._activeControllers.add(ac);
           const timer = setTimeout(() => ac.abort(), opts.timeoutMs || 60000);
           let res;
           let raw = '';
@@ -405,19 +563,20 @@ class GroqMeetingClient {
             }
           } finally {
             clearTimeout(timer);
+            this._activeControllers.delete(ac);
           }
 
           if (res.status === 429) {
             const ra = parseFloat(res.headers?.get?.('retry-after') || '0');
-            const waitMs = Math.min(20000, Math.max(1500, ra > 0 ? ra * 1000 : 2000 * (attempt + 1)));
-            await sleep(waitMs);
+            const waitMs = Math.min(35000, Math.max(1500, ra > 0 ? ra * 1000 : 2000 * (attempt + 1)));
+            await this._sleep(waitMs);
             continue;
           }
 
           if (!res.ok) {
-            lastErr = new Error(`Groq chat (${model}, ${res.status}): ${raw.slice(0, 220)}`);
+            lastErr = new Error(`Groq chat (${model}, ${res.status}): ${redactSecrets(raw).slice(0, 220)}`);
             if (res.status >= 500 && attempt < 2) {
-              await sleep(1000 * (attempt + 1));
+              await this._sleep(1000 * (attempt + 1));
               continue;
             }
             break; // try fallback model
@@ -430,9 +589,18 @@ class GroqMeetingClient {
           }
           return { text: content.trim(), model };
         } catch (err) {
+          this._requireKey();
+          if (gen !== this._abortGeneration) {
+            throw err && err._abortedAll ? err : new Error(this._lastAbortReason || 'Cloud Groq AI disabled');
+          }
           lastErr = err;
           if (attempt < 2) {
-            await sleep(1000 * (attempt + 1));
+            try {
+              await this._sleep(1000 * (attempt + 1));
+            } catch (sleepErr) {
+              this._requireKey();
+              throw sleepErr;
+            }
             continue;
           }
         }
@@ -445,7 +613,7 @@ class GroqMeetingClient {
    * Generate structured meeting summary (Overview, Key Points, Decisions, Action Items).
    * Automatically runs hierarchical map-reduce when transcripts exceed ~44k chars (2+ hour meetings).
    */
-  async generateSummary({ title, app, participants, notes, segments, speakers }) {
+  async generateSummary({ title, app, createdAt, participants, notes, segments, speakers }) {
     const transcript = formatTranscriptText(segments, speakers);
     if (!transcript.trim() && !(notes || '').trim()) {
       return {
@@ -457,6 +625,8 @@ class GroqMeetingClient {
         model: SUMMARY_MODEL
       };
     }
+
+    const meetingDate = formatMeetingDate(createdAt);
 
     let sourceMaterial = transcript;
     if (transcript.length > 44000) {
@@ -482,11 +652,11 @@ class GroqMeetingClient {
         const part = await this.chatCompletion([
           {
             role: 'system',
-            content: 'You are an expert executive meeting notetaker. Extract all key facts, decisions, owners, dates, numbers, and action items from this meeting segment faithfully. Do not invent anything.'
+            content: 'You are an expert executive meeting notetaker. Extract all key facts, decisions, owners, dates, numbers, and action items from this meeting segment faithfully. Do not invent anything. Keep spoken dates relative or anchored to the provided meeting date; never invent a past year.'
           },
           {
             role: 'user',
-            content: `Part ${i + 1}/${blocks.length} of meeting "${title || 'Meeting'}":\n\n${blocks[i]}`
+            content: `Part ${i + 1}/${blocks.length} of meeting "${title || 'Meeting'}" (Date: ${meetingDate}):\n\n${blocks[i]}`
           }
         ], { model: FAST_MODEL, fallbackModel: SUMMARY_MODEL, maxTokens: 1500 });
         partSummaries.push(`--- Part ${i + 1} ---\n${part.text}`);
@@ -513,11 +683,13 @@ class GroqMeetingClient {
       '  "decisions": ["Clear decision made during the meeting (empty array if none)"],',
       '  "actionItems": [{"owner": "Name or Unassigned", "task": "Specific next step", "due": "Date/timeframe or empty string"}]',
       '}',
+      'Keep spoken dates relative or anchored to the provided meeting date; never invent a past year.',
       'Never invent facts, names, or action items that were not stated.'
     ].join('\n');
 
     const userPrompt = [
       `Meeting title: ${title || 'Untitled Meeting'}`,
+      `Date: ${meetingDate}`,
       app ? `App: ${app}` : '',
       participantsLine,
       notesBlock,
@@ -569,7 +741,10 @@ class GroqMeetingClient {
    * Identify unnamed remote speakers (remote_1, remote_2, ...) from spoken introductions,
    * direct address cues, and optional participant list. Only returns high-confidence matches.
    */
-  async inferSpeakerNames({ segments, speakers, participants, notes }) {
+  async inferSpeakerNames({ segments, speakers, participants, notes, throwOnConfigError = false }) {
+    if (throwOnConfigError) {
+      this._requireKey();
+    }
     const unnamed = Object.values(speakers || {}).filter(s => s.track === 'sys' && !s.customName && /^Speaker \d+$/i.test(s.name));
     if (unnamed.length === 0 || !segments || segments.length < 2) return {};
 
@@ -604,6 +779,9 @@ class GroqMeetingClient {
       const obj = extractJsonObject(res.text);
       return obj && typeof obj === 'object' ? obj : {};
     } catch {
+      if (throwOnConfigError) {
+        this._requireKey();
+      }
       return {};
     }
   }
@@ -664,5 +842,7 @@ module.exports = {
   formatTranscriptText,
   isLikelyHallucination,
   extractJsonObject,
-  retrieveRelevantExcerpts
+  retrieveRelevantExcerpts,
+  redactSecrets,
+  parseCommandArgs
 };

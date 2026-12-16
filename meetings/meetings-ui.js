@@ -9,6 +9,18 @@
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
   }[c]));
 
+  function safeColor(c) {
+    return /^#[0-9a-fA-F]{3,8}$/.test(String(c || '')) ? c : '#58c4ff';
+  }
+
+  function cleanErr(err) {
+    return String(err?.message || err || 'Error').replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/i, '');
+  }
+
+  function isGroqSettingsError(msg) {
+    return /\b(groq|api key|in settings|speech engine)\b/i.test(String(msg || ''));
+  }
+
   const state = {
     list: [],
     query: '',
@@ -22,9 +34,12 @@
     transcriptQuery: '',
     autoScroll: true,
     renamingSpeakerId: null,
+    stoppingId: null,
     asking: false,
     identifying: false,
     summarizing: false,
+    summaryError: null,
+    askError: null,
     renderDevices: []
   };
 
@@ -35,33 +50,56 @@
   let openSeq = 0;
   let elapsedTick = null;
   let lastElapsedAt = 0;
+  let settingsBound = false;
+  let configLoaded = false;
+  let confirmDeleteId = null;
+  let confirmDeleteTimer = null;
+  let flashTimer = null;
+  let flashedEl = null;
+  let devRefTimer = null;
+  let renameReturnFocus = null;
+  const flashTimers = new WeakMap();
 
   async function flushPendingEdits() {
     let hadError = false;
     const jobs = [];
-    if (titleSaveTimer && pendingTitleSave) {
+    if (titleSaveTimer) {
       clearTimeout(titleSaveTimer);
       titleSaveTimer = null;
-      const { id, title } = pendingTitleSave;
+    }
+    if (pendingTitleSave) {
+      const job = pendingTitleSave;
       pendingTitleSave = null;
-      if (title) {
-        jobs.push(api.updateMeta(id, { title }).catch(err => {
+      if (job.title) {
+        jobs.push(api.updateMeta(job.id, { title: job.title }).catch(err => {
           hadError = true;
-          setStatus('Could not save title: ' + (err?.message || err));
+          if (!pendingTitleSave) pendingTitleSave = job;
+          setStatus('Could not save title: ' + cleanErr(err), true);
         }));
       }
     }
-    if (notesSaveTimer && pendingNotesSave) {
+    if (notesSaveTimer) {
       clearTimeout(notesSaveTimer);
       notesSaveTimer = null;
-      const { id, notes } = pendingNotesSave;
+    }
+    if (pendingNotesSave) {
+      const job = pendingNotesSave;
       pendingNotesSave = null;
-      jobs.push(api.updateMeta(id, { notes }).then(
-        () => { if (state.selectedId === id) $('#mtgNotesSaved').textContent = 'Saved'; },
+      jobs.push(api.updateMeta(job.id, { notes: job.notes }).then(
+        () => {
+          if (state.selectedId === job.id && !pendingNotesSave) {
+            const el = $('#mtgNotesSaved');
+            if (el) el.textContent = 'Saved';
+          }
+        },
         err => {
           hadError = true;
-          if (state.selectedId === id) $('#mtgNotesSaved').textContent = 'Save failed';
-          setStatus('Could not save notes: ' + (err?.message || err));
+          if (!pendingNotesSave) pendingNotesSave = job;
+          if (state.selectedId === job.id) {
+            const el = $('#mtgNotesSaved');
+            if (el) el.textContent = 'Save failed';
+          }
+          setStatus('Could not save notes: ' + cleanErr(err), true);
         }
       ));
     }
@@ -70,11 +108,12 @@
   }
 
   function fmtTime(sec) {
-    const s = Math.max(0, Math.floor(sec || 0));
+    const n = Number(sec);
+    const s = Math.max(0, Math.floor(Number.isFinite(n) ? n : 0));
     const h = Math.floor(s / 3600);
     const m = Math.floor((s % 3600) / 60);
     const r = s % 60;
-    const pad = n => String(n).padStart(2, '0');
+    const pad = x => String(x).padStart(2, '0');
     return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
   }
 
@@ -85,7 +124,8 @@
   }
 
   function fmtDurShort(sec) {
-    const s = Math.max(0, Math.round(sec || 0));
+    const n = Number(sec);
+    const s = Math.max(0, Math.round(Number.isFinite(n) ? n : 0));
     const h = Math.floor(s / 3600);
     const m = Math.floor((s % 3600) / 60);
     const r = s % 60;
@@ -103,15 +143,116 @@
   }
 
   function linkifyTimestamps(text) {
-    return esc(text).replace(/\[(\d{1,2}:\d{2}(?::\d{2})?)\]/g, (_, ts) => {
-      const sec = parseTimestampSec(ts);
-      return `<button type="button" class="mtg-ts-link" data-jump-sec="${sec}">[${ts}]</button>`;
+    const TS = '\\d{1,2}:\\d{2}(?::\\d{2})?';
+    const bracketRe = new RegExp(`\\[(${TS}(?:\\s*(?:[–—-]|to)\\s*${TS})?(?:\\s*,\\s*${TS}(?:\\s*(?:[–—-]|to)\\s*${TS})?)*)\\]`, 'gi');
+    const itemRe = new RegExp(`^(${TS})(?:\\s*(?:[–—-]|to)\\s*(${TS}))?$`, 'i');
+    return esc(text).replace(bracketRe, (_, inner) => {
+      const parts = inner.split(/\s*,\s*/);
+      return parts.map(part => {
+        const m = part.match(itemRe);
+        if (!m) return `[${part}]`;
+        const sec = parseTimestampSec(m[1]);
+        const label = m[2] ? `${m[1]}–${m[2]}` : m[1];
+        return `<button type="button" class="mtg-ts-link" data-jump-sec="${sec}">[${label}]</button>`;
+      }).join(' ');
     });
   }
 
-  function setStatus(msg) {
+  function formatQaAnswer(text) {
+    return linkifyTimestamps(text).replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>');
+  }
+
+  function setStatus(msg, isError = false, opts = {}) {
     const el = $('#mtgStatusMsg');
-    if (el) el.textContent = msg || '';
+    if (!el) return;
+    const text = msg || '';
+    el.classList.toggle('err', Boolean(isError && text));
+    el.textContent = text;
+    if (isError && text && (opts.showSettings || isGroqSettingsError(text))) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'mtg-btn sm';
+      btn.dataset.openSettings = '1';
+      btn.textContent = 'Open Settings';
+      el.appendChild(btn);
+    }
+  }
+
+  function countActiveSpeakers(m) {
+    const list = Object.values(m?.speakers || {});
+    const active = list.filter(s => (s.segmentCount || 0) > 0).length;
+    if (active > 0) return active;
+    if ((m?.segments || []).length > 0) {
+      const ids = new Set(m.segments.map(s => s.speakerId).filter(Boolean));
+      if (ids.size > 0) return ids.size;
+    }
+    return list.some(s => s.id === 'me') ? 1 : list.length;
+  }
+
+  function renderMetaLine(m, overrideDurSec) {
+    const words = (m.segments || []).reduce((acc, s) => acc + ((String(s.text || '').trim().match(/\S+/g) || []).length), 0);
+    const spCount = countActiveSpeakers(m);
+    const dur = overrideDurSec != null ? overrideDurSec : m.durationSec;
+    const metaParts = [
+      m.app || null,
+      fmtDateShort(m.createdAt),
+      fmtDurShort(dur),
+      `${words.toLocaleString()} word${words === 1 ? '' : 's'}`,
+      `${spCount} speaker${spCount === 1 ? '' : 's'}`
+    ].filter(Boolean);
+    const el = $('#mtgMetaLine');
+    if (el) el.textContent = metaParts.join(' · ');
+  }
+
+  function clearRenameBar(restoreFocus = false) {
+    const prevSpId = state.renamingSpeakerId;
+    state.renamingSpeakerId = null;
+    const rBar = $('#mtgRenameBar');
+    if (rBar) rBar.classList.remove('on');
+    const rInp = $('#mtgRenameInp');
+    if (rInp) {
+      rInp.dataset.mid = '';
+      rInp.dataset.spid = '';
+      rInp.value = '';
+    }
+    const mergeSel = $('#mtgMergeSel');
+    if (mergeSel) {
+      mergeSel.dataset.sig = '';
+      mergeSel.value = '';
+    }
+    const returnEl = renameReturnFocus;
+    renameReturnFocus = null;
+    if (restoreFocus) {
+      if (returnEl && document.contains(returnEl)) {
+        returnEl.focus();
+      } else if (prevSpId) {
+        const fallback = document.querySelector(`#mtgSpeakerBar [data-sp-rename="${CSS.escape(prevSpId)}"]`);
+        if (fallback) fallback.focus();
+      }
+    }
+  }
+
+  function resetMeetingViewState() {
+    state.speakerFilter = 'all';
+    state.transcriptQuery = '';
+    state.autoScroll = true;
+    state.summaryError = null;
+    state.askError = null;
+    clearRenameBar(false);
+    const trFilter = $('#mtgTrFilter');
+    if (trFilter) trFilter.value = '';
+    const partAdd = $('#mtgPartAdd');
+    if (partAdd) partAdd.value = '';
+    const askInp = $('#mtgAskInp');
+    if (askInp) askInp.value = '';
+  }
+
+  function clearConfirmDelete() {
+    if (confirmDeleteTimer) {
+      clearTimeout(confirmDeleteTimer);
+      confirmDeleteTimer = null;
+    }
+    confirmDeleteId = null;
   }
 
   function setWideMain(isMeetings) {
@@ -134,6 +275,7 @@
       startBtn.style.display = 'none';
       pauseBtn.style.display = 'inline-flex';
       stopBtn.style.display = 'inline-flex';
+      stopBtn.disabled = Boolean(state.stoppingId && state.stoppingId === state.active.meetingId);
       pauseBtn.textContent = state.active.paused ? '▶ Resume' : '⏸ Pause';
       liveBar.classList.add('on');
       liveBar.classList.toggle('paused', Boolean(state.active.paused));
@@ -150,6 +292,7 @@
       startBtn.style.display = 'inline-flex';
       pauseBtn.style.display = 'none';
       stopBtn.style.display = 'none';
+      stopBtn.disabled = false;
       liveBar.classList.remove('on', 'paused');
     }
 
@@ -181,76 +324,95 @@
     box.innerHTML = state.list.map(item => {
       const isSel = item.id === state.selectedId;
       const isRec = state.active.active && state.active.meetingId === item.id;
+      const isConfirming = confirmDeleteId === item.id;
       const statusBadge = isRec
         ? '<span class="mtg-badge rec">● Live</span>'
         : item.status === 'summarizing'
           ? '<span class="mtg-badge sum">Summarizing…</span>'
           : '';
       const appBadge = item.app ? `<span class="mtg-badge">${esc(item.app)}</span>` : '';
+      const preview = item.matchSnippet || item.summaryPreview || '';
       return `
-        <div class="mtg-item ${isSel ? 'active' : ''}" data-open-mtg="${esc(item.id)}" role="button" tabindex="0">
-          <div class="mtg-item-title">${esc(item.title)}</div>
-          <div class="mtg-item-meta">
-            <span>${esc(fmtDateShort(item.createdAt))}</span>
-            <span>· ${esc(fmtDurShort(item.durationSec))}</span>
-            ${appBadge}${statusBadge}
-          </div>
-          ${!isRec ? `<button type="button" class="mtg-item-del" data-del-mtg="${esc(item.id)}" title="Delete meeting">✕</button>` : ''}
+        <div class="mtg-item ${isSel ? 'active' : ''}">
+          <button type="button" class="mtg-item-main" data-open-mtg="${esc(item.id)}" aria-current="${isSel ? 'true' : 'false'}">
+            <span class="mtg-item-title">${esc(item.title)}</span>
+            ${preview ? `<span class="mtg-item-preview">${esc(preview)}</span>` : ''}
+            <span class="mtg-item-meta">
+              <span>${esc(fmtDateShort(item.createdAt))}</span>
+              <span>· ${esc(fmtDurShort(item.durationSec))}</span>
+              ${appBadge}${statusBadge}
+            </span>
+          </button>
+          ${!isRec ? `<button type="button" class="mtg-item-del${isConfirming ? ' confirming' : ''}" data-del-mtg="${esc(item.id)}" title="${isConfirming ? 'Click again to delete' : 'Delete meeting'}" aria-label="${isConfirming ? 'Confirm delete meeting' : 'Delete meeting'}">${isConfirming ? 'Confirm?' : '✕'}</button>` : ''}
         </div>`;
     }).join('');
   }
 
-  function renderDetailShell() {
+  function renderDetailHeaderAndLeft() {
     const hero = $('#mtgEmptyHero');
     const detail = $('#mtgDetail');
     const m = state.meeting;
     if (!m) {
       hero.style.display = 'grid';
       detail.style.display = 'none';
-      return;
+      return false;
     }
     hero.style.display = 'none';
     detail.style.display = 'flex';
 
     const titleInp = $('#mtgTitleInp');
     const switchedMeeting = titleInp.dataset.mid !== m.id;
-    if (switchedMeeting || document.activeElement !== titleInp) {
-      titleInp.value = m.title || 'Untitled Meeting';
+    const hasPendingTitle = Boolean(pendingTitleSave && pendingTitleSave.id === m.id);
+    if (switchedMeeting || (document.activeElement !== titleInp && !hasPendingTitle)) {
+      titleInp.value = hasPendingTitle ? pendingTitleSave.title : (m.title || 'Untitled Meeting');
       titleInp.dataset.mid = m.id;
     }
 
-    const words = (m.segments || []).reduce((acc, s) => acc + ((s.text.trim().match(/\S+/g) || []).length), 0);
-    const metaParts = [
-      fmtDateShort(m.createdAt),
-      fmtDurShort(m.durationSec),
-      `${words.toLocaleString()} words`,
-      `${Object.keys(m.speakers || {}).length} speaker${Object.keys(m.speakers || {}).length === 1 ? '' : 's'}`
-    ];
-    if (m.app) metaParts.unshift(m.app);
-    $('#mtgMetaLine').textContent = metaParts.join(' · ');
+    const copySumBtn = $('#mtgCopySumBtn');
+    if (copySumBtn) {
+      copySumBtn.disabled = !m.summary;
+      copySumBtn.title = m.summary ? 'Copy summary as Markdown' : 'Generate a summary first';
+    }
+    const copyTrBtn = $('#mtgCopyTrBtn');
+    if (copyTrBtn) {
+      const hasSegs = Boolean(m.segments && m.segments.length);
+      copyTrBtn.disabled = !hasSegs;
+      copyTrBtn.title = hasSegs ? 'Copy transcript' : 'No transcript lines yet';
+    }
+
+    renderMetaLine(m);
 
     // Participants chips
     const parts = m.participants || [];
     $('#mtgPartList').innerHTML = parts.map(p =>
-      `<span class="mtg-part-chip">${esc(p)}<button type="button" data-rm-part="${esc(p)}" title="Remove">✕</button></span>`
+      `<span class="mtg-part-chip">${esc(p)}<button type="button" data-rm-part="${esc(p)}" title="Remove" aria-label="Remove participant ${esc(p)}">✕</button></span>`
     ).join('');
 
     // Notes textarea: always update when switching to a different meeting even if previously focused
     const notesEl = $('#mtgNotesArea');
-    if (notesEl.dataset.mid !== m.id || document.activeElement !== notesEl) {
-      notesEl.value = m.notes || '';
+    const hasPendingNotes = Boolean(pendingNotesSave && pendingNotesSave.id === m.id);
+    if (notesEl.dataset.mid !== m.id || (document.activeElement !== notesEl && !hasPendingNotes)) {
+      notesEl.value = hasPendingNotes ? pendingNotesSave.notes : (m.notes || '');
       notesEl.dataset.mid = m.id;
-      $('#mtgNotesSaved').textContent = 'Saved';
+      const savedEl = $('#mtgNotesSaved');
+      if (savedEl && !hasPendingNotes) savedEl.textContent = 'Saved';
     }
 
     renderLeftPane();
+    return true;
+  }
+
+  function renderDetailShell() {
+    if (!renderDetailHeaderAndLeft()) return;
     renderSpeakerBar();
     renderTranscript();
   }
 
   function renderLeftPane() {
     document.querySelectorAll('.mtg-subtab').forEach(btn => {
-      btn.classList.toggle('on', btn.dataset.mtab === state.leftTab);
+      const on = btn.dataset.mtab === state.leftTab;
+      btn.classList.toggle('on', on);
+      btn.setAttribute('aria-selected', on ? 'true' : 'false');
     });
     $('#mtgTabNotes').style.display = state.leftTab === 'notes' ? 'flex' : 'none';
     $('#mtgTabSummary').style.display = state.leftTab === 'summary' ? 'flex' : 'none';
@@ -258,6 +420,12 @@
 
     const m = state.meeting;
     if (!m) return;
+
+    const copySumBtn = $('#mtgCopySumBtn');
+    if (copySumBtn) {
+      copySumBtn.disabled = !m.summary;
+      copySumBtn.title = m.summary ? 'Copy summary as Markdown' : 'Generate a summary first';
+    }
 
     // Summary pane
     const sumBox = $('#mtgSummaryBody');
@@ -267,13 +435,16 @@
       sumBtn.disabled = busySum;
       sumBtn.textContent = busySum ? 'Summarizing…' : (m.summary ? 'Regenerate' : 'Generate Summary');
     }
+    const sumErrHtml = state.summaryError
+      ? `<div class="mtg-err-box" role="alert"><span>${esc(state.summaryError)}</span>${isGroqSettingsError(state.summaryError) ? '<button type="button" class="mtg-btn sm" data-open-settings="1">Open Settings</button>' : ''}</div>`
+      : '';
     if (busySum) {
       sumBox.innerHTML = '<div class="empty">Generating structured summary with Groq openai/gpt-oss-120b…</div>';
     } else if (!m.summary) {
-      sumBox.innerHTML = '<div class="empty">No summary yet. Stop recording to auto-summarize, or click <b>Generate Summary</b> anytime.</div>';
+      sumBox.innerHTML = sumErrHtml + '<div class="empty">No summary yet. Stop recording to auto-summarize, or click <b>Generate Summary</b> anytime.</div>';
     } else {
       const s = m.summary;
-      let html = '';
+      let html = sumErrHtml;
       if (s.overview) {
         html += `<div class="mtg-sum-sec"><h3>Overview</h3><p>${linkifyTimestamps(s.overview)}</p></div>`;
       }
@@ -285,14 +456,14 @@
       }
       if (s.actionItems?.length) {
         html += `<div class="mtg-sum-sec"><h3>Action Items</h3>${s.actionItems.map((a, idx) => `
-          <label class="mtg-action-item ${a.done ? 'done' : ''}">
-            <input type="checkbox" data-act-idx="${idx}" ${a.done ? 'checked' : ''}>
+          <div class="mtg-action-item ${a.done ? 'done' : ''}">
+            <input type="checkbox" data-act-idx="${idx}" aria-label="${esc(a.task)}" ${a.done ? 'checked' : ''}>
             <span class="mtg-action-txt">
               ${a.owner && a.owner !== 'Unassigned' ? `<span class="mtg-owner">${esc(a.owner)}</span>` : ''}
               ${linkifyTimestamps(a.task)}
               ${a.due ? `<span class="mtg-due">(${esc(a.due)})</span>` : ''}
             </span>
-          </label>`).join('')}</div>`;
+          </div>`).join('')}</div>`;
       }
       if (s.model) {
         html += `<div class="mute small" style="font-size:12px">Generated with ${esc(s.model)}</div>`;
@@ -303,14 +474,17 @@
     // Ask pane
     const qaList = $('#mtgQaList');
     const qa = m.qa || [];
+    const askErrHtml = state.askError
+      ? `<div class="mtg-err-box" role="alert"><span>${esc(state.askError)}</span>${isGroqSettingsError(state.askError) ? '<button type="button" class="mtg-btn sm" data-open-settings="1">Open Settings</button>' : ''}</div>`
+      : '';
     if (!qa.length) {
-      qaList.innerHTML = '<div class="mute small">Ask anything about this meeting. Answers are grounded in the transcript and notes with clickable timestamp citations.</div>';
+      qaList.innerHTML = '<div class="mute small">Ask anything about this meeting. Answers are grounded in the transcript and notes with clickable timestamp citations.</div>' + askErrHtml;
     } else {
       qaList.innerHTML = qa.map(item => `
         <div class="mtg-qa-turn">
           <div class="mtg-qa-q">${esc(item.q)}</div>
-          <div class="mtg-qa-a">${linkifyTimestamps(item.a)}</div>
-        </div>`).join('');
+          <div class="mtg-qa-a">${formatQaAnswer(item.a)}</div>
+        </div>`).join('') + askErrHtml;
       qaList.scrollTop = qaList.scrollHeight;
     }
     const askBtn = $('#mtgAskBtn');
@@ -325,14 +499,17 @@
     const bar = $('#mtgSpeakerBar');
     if (!m || !bar) return;
     const speakers = Object.values(m.speakers || {});
-    let html = `<button type="button" class="mtg-sp-pill ${state.speakerFilter === 'all' ? 'on' : ''}" data-sp-filter="all">All</button>`;
+    const allOn = state.speakerFilter === 'all';
+    let html = `<button type="button" class="mtg-sp-pill ${allOn ? 'on' : ''}" data-sp-filter="all" aria-pressed="${allOn ? 'true' : 'false'}">All</button>`;
     for (const sp of speakers) {
-      const on = state.speakerFilter === sp.id ? 'on' : '';
+      const on = state.speakerFilter === sp.id;
       html += `
-        <span class="mtg-sp-pill ${on}" data-sp-filter="${esc(sp.id)}">
-          <span class="mtg-sp-dot" style="background:${esc(sp.color || '#58c4ff')}"></span>
-          <span>${esc(sp.name)}</span>
-          <button type="button" class="mtg-sp-edit" data-sp-rename="${esc(sp.id)}" title="Rename or merge speaker">✎</button>
+        <span class="mtg-sp-chip ${on ? 'on' : ''}">
+          <button type="button" class="mtg-sp-pill ${on ? 'on' : ''}" data-sp-filter="${esc(sp.id)}" aria-pressed="${on ? 'true' : 'false'}">
+            <span class="mtg-sp-dot" style="background:${safeColor(sp.color)}"></span>
+            <span>${esc(sp.name)}</span>
+          </button>
+          <button type="button" class="mtg-sp-edit" data-sp-rename="${esc(sp.id)}" title="Rename or merge speaker" aria-label="Rename speaker ${esc(sp.name)}">✎</button>
         </span>`;
     }
     bar.innerHTML = html;
@@ -343,7 +520,8 @@
     if (rSp) {
       rBar.classList.add('on');
       const rInp = $('#mtgRenameInp');
-      if (rInp.dataset.spid !== rSp.id) {
+      if (rInp.dataset.mid !== m.id || rInp.dataset.spid !== rSp.id) {
+        rInp.dataset.mid = m.id;
         rInp.dataset.spid = rSp.id;
         rInp.value = rSp.name;
       }
@@ -352,14 +530,21 @@
       if (rSp.id !== 'me' && others.length) {
         mergeSel.style.display = 'inline-block';
         $('#mtgMergeBtn').style.display = 'inline-flex';
-        mergeSel.innerHTML = `<option value="">Merge into…</option>` +
-          others.map(o => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join('');
+        const sig = `${m.id}|${rSp.id}|${others.map(o => `${o.id}:${o.name}`).join(',')}`;
+        if (mergeSel.dataset.sig !== sig) {
+          const prevVal = mergeSel.value;
+          mergeSel.dataset.sig = sig;
+          mergeSel.innerHTML = `<option value="">Merge into…</option>` +
+            others.map(o => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join('');
+          if (prevVal && others.some(o => o.id === prevVal)) mergeSel.value = prevVal;
+        }
       } else {
         mergeSel.style.display = 'none';
         $('#mtgMergeBtn').style.display = 'none';
+        mergeSel.dataset.sig = '';
       }
     } else {
-      rBar.classList.remove('on');
+      clearRenameBar(false);
     }
   }
 
@@ -368,6 +553,10 @@
     const feed = $('#mtgTranscriptFeed');
     if (!m || !feed) return;
 
+    const sameMeeting = feed.dataset.mid === m.id;
+    const prevScrollTop = sameMeeting ? feed.scrollTop : 0;
+    feed.dataset.mid = m.id;
+
     const speakers = m.speakers || {};
     const speakerList = Object.values(speakers);
     const q = state.transcriptQuery.trim().toLowerCase();
@@ -375,7 +564,7 @@
       if (state.speakerFilter !== 'all' && seg.speakerId !== state.speakerFilter) return false;
       if (q) {
         const spName = (speakers[seg.speakerId]?.name || '').toLowerCase();
-        if (!seg.text.toLowerCase().includes(q) && !spName.includes(q)) return false;
+        if (!String(seg.text || '').toLowerCase().includes(q) && !spName.includes(q)) return false;
       }
       return true;
     });
@@ -391,36 +580,40 @@
       return;
     }
 
-    const optsHtml = speakerList.map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('');
+    const showJump = !state.autoScroll && state.active.active && state.active.meetingId === m.id;
     feed.innerHTML = segs.map(seg => {
       const sp = speakers[seg.speakerId] || { name: seg.speakerId, color: '#58c4ff' };
+      const startSec = Number.isFinite(Number(seg.startSec)) ? Number(seg.startSec) : 0;
       const reassignSel = speakerList.length > 1
-        ? `<select class="mtg-seg-reassign" data-reassign-seg="${esc(seg.id)}" title="Reassign speaker">${optsHtml.replace(`value="${esc(seg.speakerId)}"`, `value="${esc(seg.speakerId)}" selected`)}</select>`
+        ? `<select class="mtg-seg-reassign" data-reassign-seg="${esc(seg.id)}" title="Reassign speaker" aria-label="Reassign speaker">${speakerList.map(s => `<option value="${esc(s.id)}"${s.id === seg.speakerId ? ' selected' : ''}>${esc(s.name)}</option>`).join('')}</select>`
         : '';
       return `
-        <div class="mtg-seg" data-seg-id="${esc(seg.id)}" data-seg-sec="${seg.startSec}">
+        <div class="mtg-seg" data-seg-id="${esc(seg.id)}" data-seg-sec="${startSec}">
           <div class="mtg-seg-head">
-            <button type="button" class="mtg-seg-sp" data-sp-rename="${esc(seg.speakerId)}" style="color:${esc(sp.color || '#58c4ff')}" title="Click to rename speaker">${esc(sp.name)}</button>
-            <span class="mtg-seg-time">${fmtTime(seg.startSec)}</span>
+            <button type="button" class="mtg-seg-sp" data-sp-rename="${esc(seg.speakerId)}" style="color:${safeColor(sp.color)}" title="Click to rename speaker">${esc(sp.name)}</button>
+            <span class="mtg-seg-time">${fmtTime(startSec)}</span>
             ${reassignSel}
           </div>
           <p class="mtg-seg-txt">${esc(seg.text)}</p>
         </div>`;
-    }).join('') + '<button type="button" class="mtg-jump-live" id="mtgJumpLive">↓ Jump to live</button>';
+    }).join('') + `<button type="button" class="mtg-jump-live${showJump ? ' on' : ''}" id="mtgJumpLive">↓ Jump to live</button>`;
 
     if (forceScroll || (state.autoScroll && state.active.active && state.active.meetingId === m.id)) {
       feed.scrollTop = feed.scrollHeight;
+    } else {
+      feed.scrollTop = prevScrollTop;
     }
   }
 
   function jumpToTimestamp(targetSec) {
     const feed = $('#mtgTranscriptFeed');
-    if (!feed || targetSec < 0) return;
+    if (!feed || !Number.isFinite(targetSec) || targetSec < 0) return;
     // Clear filters if needed so timestamp is visible
     if (state.speakerFilter !== 'all' || state.transcriptQuery) {
       state.speakerFilter = 'all';
       state.transcriptQuery = '';
-      $('#mtgTrFilter').value = '';
+      const filt = $('#mtgTrFilter');
+      if (filt) filt.value = '';
       renderSpeakerBar();
       renderTranscript();
     }
@@ -429,13 +622,30 @@
     let best = nodes[0];
     let bestDiff = Infinity;
     for (const el of nodes) {
-      const s = parseFloat(el.dataset.segSec || '0');
+      const s = Number.isFinite(Number(el.dataset.segSec)) ? Number(el.dataset.segSec) : 0;
       const diff = Math.abs(s - targetSec);
       if (diff < bestDiff) { bestDiff = diff; best = el; }
     }
-    best.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    state.autoScroll = false;
+    const jump = $('#mtgJumpLive');
+    if (jump) jump.classList.toggle('on', Boolean(state.active.active && state.active.meetingId === state.meeting?.id));
+    feed.scrollTo({ top: Math.max(0, best.offsetTop - feed.clientHeight / 2), behavior: 'smooth' });
+    if (flashTimer) {
+      clearTimeout(flashTimer);
+      flashTimer = null;
+    }
+    if (flashedEl && flashedEl !== best) {
+      flashedEl.classList.remove('flash');
+    }
+    best.classList.remove('flash');
+    void best.offsetWidth;
     best.classList.add('flash');
-    setTimeout(() => best.classList.remove('flash'), 1800);
+    flashedEl = best;
+    flashTimer = setTimeout(() => {
+      best.classList.remove('flash');
+      if (flashedEl === best) flashedEl = null;
+      flashTimer = null;
+    }, 1800);
   }
 
   /* ---------- Data Actions ---------- */
@@ -453,6 +663,7 @@
     if (seq !== openSeq) return;
     if (!id) {
       state.meeting = null;
+      resetMeetingViewState();
       renderList();
       renderDetailShell();
       return;
@@ -461,16 +672,15 @@
       const m = await api.get(id);
       if (seq !== openSeq || state.selectedId !== id) return;
       state.meeting = m;
-      state.speakerFilter = 'all';
-      state.transcriptQuery = '';
-      state.renamingSpeakerId = null;
-      state.autoScroll = true;
-      const filt = $('#mtgTrFilter');
-      if (filt) filt.value = '';
+      resetMeetingViewState();
       renderList();
       renderDetailShell();
     } catch (err) {
-      if (seq === openSeq) setStatus('Could not load meeting: ' + err.message);
+      if (seq === openSeq) {
+        state.selectedId = state.meeting?.id || null;
+        renderList();
+        setStatus('Could not load meeting: ' + cleanErr(err), true);
+      }
     }
   }
 
@@ -494,11 +704,12 @@
         setStatus('');
       }
     } catch (err) {
-      setStatus('Could not start meeting: ' + err.message);
+      setStatus('Could not start meeting: ' + cleanErr(err), true);
     }
   }
 
   function syncConfigToMain() {
+    if (!configLoaded) return;
     const b = window.__voxaBridge;
     if (!b) return;
     const data = b.getState();
@@ -507,23 +718,51 @@
 
   /* ---------- Settings Wiring ---------- */
 
-  async function loadAudioDevicesForSettings() {
+  async function loadAudioDevicesForSettings(interactive = false) {
     const sel = $('#mtgRenderSel');
-    if (!sel) return;
-    const devs = await api.listDevices().catch(() => ({ renders: [] }));
-    state.renderDevices = devs.renders || [];
-    const cfg = window.__voxaBridge?.getState()?.cfg || {};
-    const cur = cfg.meetingRenderDevice || '';
-    let html = '<option value="">System default (Auto Multimedia + Comm)</option>';
-    for (const d of state.renderDevices) {
-      const tag = d.isDefault ? ' (Default)' : '';
-      html += `<option value="${esc(d.id)}">${esc(d.name + tag)}</option>`;
+    const refBtn = $('#mtgDevRef');
+    if (interactive && refBtn) {
+      if (!refBtn.dataset.origLabel) refBtn.dataset.origLabel = refBtn.textContent;
+      if (devRefTimer) { clearTimeout(devRefTimer); devRefTimer = null; }
+      refBtn.disabled = true;
+      refBtn.textContent = 'Refreshing…';
     }
-    if (cur && !state.renderDevices.some(d => d.id === cur)) {
-      html += `<option value="${esc(cur)}">Saved device (disconnected)</option>`;
+    try {
+      const devs = await api.listDevices();
+      state.renderDevices = devs?.renders || [];
+      if (sel) {
+        const cfg = window.__voxaBridge?.getState()?.cfg || {};
+        const cur = cfg.meetingRenderDevice || '';
+        let html = '<option value="">System default (Auto Multimedia + Comm)</option>';
+        for (const d of state.renderDevices) {
+          const tag = d.isDefault ? ' (Default)' : '';
+          html += `<option value="${esc(d.id)}">${esc(d.name + tag)}</option>`;
+        }
+        if (cur && !state.renderDevices.some(d => d.id === cur)) {
+          html += `<option value="${esc(cur)}">Saved device (disconnected)</option>`;
+        }
+        sel.innerHTML = html;
+        sel.value = cur;
+      }
+      if (interactive && refBtn) {
+        const n = state.renderDevices.length;
+        refBtn.textContent = `${n} output${n === 1 ? '' : 's'} found`;
+        devRefTimer = setTimeout(() => {
+          refBtn.textContent = refBtn.dataset.origLabel || 'Refresh system audio devices';
+          devRefTimer = null;
+        }, 2500);
+      }
+    } catch (err) {
+      if (interactive && refBtn) {
+        refBtn.textContent = 'Refresh failed';
+        devRefTimer = setTimeout(() => {
+          refBtn.textContent = refBtn.dataset.origLabel || 'Refresh system audio devices';
+          devRefTimer = null;
+        }, 2500);
+      }
+    } finally {
+      if (interactive && refBtn) refBtn.disabled = false;
     }
-    sel.innerHTML = html;
-    sel.value = cur;
   }
 
   function bindMeetingSettings() {
@@ -544,42 +783,60 @@
       if (cfg[k] === undefined) cfg[k] = v;
     }
 
-    const bindVal = (sel, key) => {
+    const syncVal = (sel, key) => {
       const el = $(sel);
-      if (!el) return;
-      el.value = cfg[key] ?? '';
-      el.onchange = () => {
-        cfg[key] = el.value.trim();
-        b.save();
-        syncConfigToMain();
-      };
+      if (el) el.value = cfg[key] ?? '';
     };
-    const bindChk = (sel, key) => {
+    const syncChk = (sel, key) => {
       const el = $(sel);
-      if (!el) return;
-      el.checked = cfg[key] !== false;
-      el.onchange = () => {
-        cfg[key] = el.checked;
-        b.save();
-        syncConfigToMain();
-      };
+      if (el) el.checked = cfg[key] !== false;
     };
 
-    bindVal('#mtgDetect', 'meetingDetect');
-    bindVal('#mtgMeName', 'meetingMeName');
-    bindVal('#mtgRenderSel', 'meetingRenderDevice');
-    bindChk('#mtgFloat', 'meetingFloat');
-    bindChk('#mtgHideShare', 'meetingHideFromShare');
-    bindChk('#mtgBleed', 'meetingBleedSuppress');
-    bindChk('#mtgAutoSum', 'meetingAutoSummarize');
+    syncVal('#mtgDetect', 'meetingDetect');
+    syncVal('#mtgMeName', 'meetingMeName');
+    syncVal('#mtgRenderSel', 'meetingRenderDevice');
+    syncChk('#mtgFloat', 'meetingFloat');
+    syncChk('#mtgHideShare', 'meetingHideFromShare');
+    syncChk('#mtgBleed', 'meetingBleedSuppress');
+    syncChk('#mtgAutoSum', 'meetingAutoSummarize');
 
-    const refBtn = $('#mtgDevRef');
-    if (refBtn) refBtn.onclick = () => loadAudioDevicesForSettings();
+    if (!settingsBound) {
+      settingsBound = true;
+      const bindVal = (sel, key) => {
+        const el = $(sel);
+        if (!el) return;
+        el.onchange = () => {
+          b.getState().cfg[key] = el.value.trim();
+          b.save();
+          syncConfigToMain();
+        };
+      };
+      const bindChk = (sel, key) => {
+        const el = $(sel);
+        if (!el) return;
+        el.onchange = () => {
+          b.getState().cfg[key] = el.checked;
+          b.save();
+          syncConfigToMain();
+        };
+      };
 
-    // Sync immediately (0 ms delay) whenever core Voxa settings or dictionary change
-    window.__voxaOnConfigChanged = () => syncConfigToMain();
-    $('#dictAdd')?.addEventListener('submit', () => queueMicrotask(syncConfigToMain));
-    loadAudioDevicesForSettings();
+      bindVal('#mtgDetect', 'meetingDetect');
+      bindVal('#mtgMeName', 'meetingMeName');
+      bindVal('#mtgRenderSel', 'meetingRenderDevice');
+      bindChk('#mtgFloat', 'meetingFloat');
+      bindChk('#mtgHideShare', 'meetingHideFromShare');
+      bindChk('#mtgBleed', 'meetingBleedSuppress');
+      bindChk('#mtgAutoSum', 'meetingAutoSummarize');
+
+      const refBtn = $('#mtgDevRef');
+      if (refBtn) refBtn.onclick = () => loadAudioDevicesForSettings(true);
+
+      // Sync immediately (0 ms delay) whenever core Voxa settings or dictionary change
+      window.__voxaOnConfigChanged = () => syncConfigToMain();
+    }
+
+    loadAudioDevicesForSettings(false);
     syncConfigToMain();
   }
 

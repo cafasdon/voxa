@@ -21,7 +21,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 4px;
+    padding: 14px;
   }
   .pill {
     display: flex;
@@ -76,7 +76,7 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    max-width: 175px;
+    max-width: 245px;
     color: #f7f2f5;
   }
   .meters {
@@ -125,9 +125,9 @@
   button.primary {
     background: #ff2e93;
     border-color: #ff2e93;
-    color: #fff;
+    color: #0b0a0b;
   }
-  button.primary:hover { background: #e62381; }
+  button.primary:hover { background: #ff4fa4; }
   button.danger {
     background: #3b1322;
     border-color: #ff4d8d;
@@ -170,7 +170,7 @@ function render(state) {
   pill.className = 'pill' + (mode === 'prompt' ? ' prompt' : mode === 'paused' ? ' paused' : '');
 
   if (mode === 'prompt') {
-    const key = `prompt:${state.app}:${state.sessionKey}`;
+    const key = `prompt:${state.app}:${state.title || ''}:${state.sessionKey}`;
     if (key !== lastKey) {
       lastKey = key;
       lastMode = mode;
@@ -198,7 +198,7 @@ function render(state) {
       lastMode = mode;
       pill.innerHTML = `
         <span class="dot"></span>
-        <span class="label">Call ended — stop &amp; summarize?</span>
+        <span class="label" title="Call ended — stop and summarize?">Call ended — stop &amp; summarize?</span>
         <div class="btns">
           <button class="primary" id="btnStopEnd">■ Stop</button>
           <button id="btnKeep">Keep going</button>

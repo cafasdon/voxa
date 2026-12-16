@@ -66,6 +66,7 @@ class MeetingCoordinator {
     this.session = null;
     this._startPromise = null;
     this._meetingLocks = new Map();
+    this._summarizingIds = new Set();
     this._saveTimer = null;
     this._tickTimer = null;
     this._ipcRegistered = false;
@@ -138,12 +139,18 @@ class MeetingCoordinator {
     for (const item of idx) {
       if (item.status === 'recording' || item.status === 'summarizing') {
         try {
-          await this._applyToFreshMeeting(item.id, fresh => {
+          let changed = false;
+          const updated = await this._applyToFreshMeeting(item.id, (fresh, activeSess) => {
+            if (activeSess || this._summarizingIds.has(fresh.id)) return false;
             if (fresh.status !== 'recording' && fresh.status !== 'summarizing') return false;
             fresh.status = 'ready';
             if (!fresh.endedAt) fresh.endedAt = Date.now();
+            changed = true;
             return true;
           });
+          if (changed && updated) {
+            this._emitRenderer('meeting_updated', { meeting: updated });
+          }
         } catch {}
       }
     }
@@ -464,14 +471,44 @@ class MeetingCoordinator {
         tcpServer.listen(0, '127.0.0.1', () => resolve(tcpServer.address().port));
       });
 
+      // Guard against stopMeeting() / stopForQuit() firing while listen() was awaiting
+      if (this.session !== session || session.stopping) {
+        await rollback();
+        return { ok: false, canceled: true };
+      }
+
+      tcpServer.on('error', err => {
+        if (this.session === session && !session.stopping) {
+          this._emitStatus('Audio stream error: ' + err.message);
+        }
+      });
+
+      const tokenBuf = Buffer.from(token, 'ascii');
+      let preAuthCount = 0;
+
       tcpServer.on('connection', sock => {
-        if (session.socket || session.stopping) {
+        if (session.socket || session.stopping || preAuthCount >= 4) {
           sock.destroy();
           return;
         }
-        session.socket = sock;
+        preAuthCount++;
         let authed = false;
+        let preAuthReleased = false;
+        const releasePreAuth = () => {
+          if (!preAuthReleased) {
+            preAuthReleased = true;
+            preAuthCount = Math.max(0, preAuthCount - 1);
+          }
+        };
         let headBuf = Buffer.alloc(0);
+
+        // Pre-auth idle timeout (prevents local Slowloris / port-scanner deadlock)
+        sock.setTimeout(3000, () => {
+          if (!authed) sock.destroy();
+        });
+
+        sock.on('close', releasePreAuth);
+        sock.on('error', () => { releasePreAuth(); });
 
         sock.on('data', data => {
           if (session.stopping) return;
@@ -479,16 +516,26 @@ class MeetingCoordinator {
           if (!authed) {
             headBuf = Buffer.concat([headBuf, data]);
             const nl = headBuf.indexOf(10);
-            if (nl < 0) {
-              if (headBuf.length > 128) sock.destroy();
+            if ((nl < 0 && headBuf.length > 128) || nl > 128) {
+              sock.destroy();
               return;
             }
-            const got = headBuf.subarray(0, nl).toString('ascii').trim();
-            if (got !== token) {
+            if (nl < 0) return;
+
+            const gotStr = headBuf.subarray(0, nl).toString('ascii').trim();
+            const gotBuf = Buffer.from(gotStr, 'ascii');
+            const valid = gotBuf.length === tokenBuf.length && crypto.timingSafeEqual(gotBuf, tokenBuf);
+            if (!valid || session.socket || session.stopping) {
               sock.destroy();
               return;
             }
             authed = true;
+            releasePreAuth();
+            sock.setTimeout(0);
+            session.socket = sock;
+            // Close TCP listener immediately once capture.ps1 authenticates
+            try { tcpServer.close(); } catch {}
+
             const rest = headBuf.subarray(nl + 1);
             headBuf = Buffer.alloc(0);
             if (rest.length && !session.paused) session.chunker.pushStreamBytes(rest);
@@ -497,20 +544,18 @@ class MeetingCoordinator {
           if (session.paused) return;
           session.chunker.pushStreamBytes(data);
         });
-
-        sock.on('error', () => {});
       });
 
-      // Spawn WASAPI capture helper
+      // Spawn WASAPI capture helper (pass token via stdin, colon-bind -Mic/-Render for leading-hyphen safety)
       const args = [
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath,
         '-Port', String(port),
-        '-Token', token,
-        '-Mic', this.cfg.mic || 'default',
-        '-Render', this.cfg.meetingRenderDevice || 'default'
+        `-Mic:${this.cfg.mic || 'default'}`,
+        `-Render:${this.cfg.meetingRenderDevice || 'default'}`
       ];
       const proc = cp.spawn('powershell', args, { windowsHide: true });
       session.proc = proc;
+      try { proc.stdin.write(`AUTH:${token}\n`); } catch {}
 
       let outBuf = '';
       proc.stdout.setEncoding('utf8');
@@ -690,8 +735,9 @@ class MeetingCoordinator {
   }
 
   _pumpChunkQueue(session) {
+    if (this.session !== session) return;
     const maxWorkers = this.groq.maxConcurrency || 2;
-    while (session.activeWorkers < maxWorkers && session.chunkQueue.length > 0) {
+    while (this.session === session && session.activeWorkers < maxWorkers && session.chunkQueue.length > 0) {
       const chunk = session.chunkQueue.shift();
       session.activeWorkers++;
       this._updateQueueCount(session);
@@ -748,6 +794,8 @@ class MeetingCoordinator {
         : session.drainPromise;
     }
 
+    const deadlineAt = waitTimeoutMs > 0 ? Date.now() + waitTimeoutMs : 0;
+
     const drain = (async () => {
       try {
         clearInterval(this._tickTimer); this._tickTimer = null;
@@ -761,9 +809,12 @@ class MeetingCoordinator {
         if (session.proc) {
           const p = session.proc;
           try { p.stdin.write('STOP\n'); } catch {}
+          const procWait = deadlineAt > 0
+            ? Math.max(300, Math.min(2500, deadlineAt - Date.now() - 1200))
+            : 2500;
           await Promise.race([
             new Promise(res => p.once('exit', res)),
-            new Promise(res => setTimeout(() => { try { p.kill(); } catch {} res(); }, 2500))
+            new Promise(res => setTimeout(() => { try { p.kill(); } catch {} res(); }, procWait))
           ]);
         }
         try { session.socket?.destroy(); } catch {}
@@ -778,10 +829,18 @@ class MeetingCoordinator {
           pendingChunks: session.pendingChunks
         });
 
-        // Wait for queued + in-flight transcriptions (bounded when quitting)
+        // Wait for queued + in-flight transcriptions within single shared deadline (leaving 800ms for atomic save)
         const drained = this._waitChunksDrained(session);
-        if (waitTimeoutMs > 0) {
-          await Promise.race([drained, new Promise(res => setTimeout(res, waitTimeoutMs))]);
+        if (deadlineAt > 0) {
+          const remaining = Math.max(50, deadlineAt - Date.now() - 800);
+          let timedOut = false;
+          await Promise.race([
+            drained,
+            new Promise(res => setTimeout(() => { timedOut = true; res(); }, remaining))
+          ]);
+          if (timedOut) {
+            session.chunkQueue.length = 0;
+          }
         } else {
           await drained;
         }
@@ -790,12 +849,16 @@ class MeetingCoordinator {
         this._recomputeSpeakerCounts(session.meeting, session.diarizer);
         session.meeting.status = 'ready';
 
+        // Clear session BEFORE final save finishes so no timed-out worker keeps pumping
+        session.chunkQueue.length = 0;
+
         // Persist final flushed segments under per-meeting lock
         await this._runMeetingOp(session.meeting.id, () => this.store.saveMeeting(session.meeting));
       } catch (err) {
         this._emitStatus('Final meeting save failed: ' + err.message);
         throw err;
       } finally {
+        session.chunkQueue.length = 0;
         if (this.session === session) this.session = null;
         this.onTrayUpdate(false);
       }
@@ -828,22 +891,23 @@ class MeetingCoordinator {
     try {
       await this._stopCaptureAndDrain(session, 0);
     } catch (err) {
-      this._emitRenderer('stopped', { meeting: session.meeting, error: err.message });
+      this._emitRenderer('stopped', { meeting: session.meeting, error: err.message, saveError: true });
       throw err;
     }
     const meetingId = session.meeting.id;
 
-    const canUseGroq = this._canUseGroq();
-    let latest = await this._readFreshIfExists(meetingId);
-    if (!latest) {
-      this._emitRenderer('stopped', { meeting: null });
-      return { ok: true, meeting: null };
-    }
-
+    let latest = session.meeting;
     let postStopError = '';
+    let hadSaveError = false;
     try {
+      latest = await this._readFreshIfExists(meetingId);
+      if (!latest) {
+        this._emitRenderer('stopped', { meeting: null });
+        return { ok: true, meeting: null };
+      }
+
       // Automatic AI speaker identification (only when Groq engine active)
-      if (canUseGroq && latest.segments.length >= 2) {
+      if (this._canUseGroq() && latest.segments.length >= 2) {
         try {
           const nameMap = await this.groq.inferSpeakerNames({
             segments: latest.segments,
@@ -875,48 +939,70 @@ class MeetingCoordinator {
         } catch {}
       }
 
-      // Automatic post-meeting summary (only when Groq engine active & enabled)
+      // Re-check engine right before automatic summary (user may have switched to Local during speaker ID)
       const hasContent = latest.segments.length > 0 || (latest.notes || '').trim().length > 0;
-      if (canUseGroq && hasContent && this.cfg.meetingAutoSummarize !== false) {
-        const marked = await this._applyToFreshMeeting(meetingId, fresh => {
-          fresh.status = 'summarizing';
-          return true;
-        });
-        if (!marked) {
-          this._emitRenderer('stopped', { meeting: null });
-          return { ok: true, meeting: null };
-        }
-        latest = marked;
-        this._emitRenderer('summarizing', { meetingId });
+      if (this._canUseGroq() && hasContent && this.cfg.meetingAutoSummarize !== false) {
+        this._summarizingIds.add(meetingId);
         try {
-          const summary = await this.groq.generateSummary(latest);
-          const saved = await this._applyToFreshMeeting(meetingId, fresh => {
-            fresh.summary = summary;
-            if (!fresh.hasCustomTitle && summary.suggestedTitle) {
-              fresh.title = summary.suggestedTitle;
-            }
-            fresh.status = 'ready';
+          const marked = await this._applyToFreshMeeting(meetingId, fresh => {
+            fresh.status = 'summarizing';
             return true;
           });
-          latest = saved; // null if deleted while summarizing
-        } catch (err) {
-          postStopError = 'Summary could not be generated: ' + err.message;
-          const saved = await this._applyToFreshMeeting(meetingId, fresh => {
-            fresh.status = 'ready';
-            return true;
-          }).catch(() => latest);
-          latest = saved;
-          this._emitStatus(postStopError);
+          if (!marked) {
+            this._emitRenderer('stopped', { meeting: null });
+            return { ok: true, meeting: null };
+          }
+          latest = marked;
+          this._emitRenderer('summarizing', { meetingId });
+          try {
+            const summary = await this.groq.generateSummary(latest);
+            try {
+              const saved = await this._applyToFreshMeeting(meetingId, fresh => {
+                fresh.summary = summary;
+                if (!fresh.hasCustomTitle && summary.suggestedTitle) {
+                  fresh.title = summary.suggestedTitle;
+                }
+                fresh.status = 'ready';
+                return true;
+              });
+              latest = saved; // null if deleted while summarizing
+            } catch (saveErr) {
+              hadSaveError = true;
+              postStopError = 'Summary save failed: ' + saveErr.message;
+              const fallback = await this._applyToFreshMeeting(meetingId, fresh => {
+                fresh.status = 'ready';
+                return true;
+              }).catch(() => ({ ...latest, summary, status: 'ready' }));
+              latest = fallback ? { ...fallback, status: 'ready' } : null;
+              this._emitStatus(postStopError);
+            }
+          } catch (aiErr) {
+            postStopError = 'Summary could not be generated: ' + aiErr.message;
+            const saved = await this._applyToFreshMeeting(meetingId, fresh => {
+              fresh.status = 'ready';
+              return true;
+            }).catch(() => ({ ...latest, status: 'ready' }));
+            latest = saved ? { ...saved, status: 'ready' } : null;
+            this._emitStatus(postStopError);
+          }
+        } finally {
+          this._summarizingIds.delete(meetingId);
         }
       }
     } catch (err) {
+      hadSaveError = true;
       postStopError = err.message;
+      const safeLatest = latest ? { ...latest, status: 'ready' } : null;
       this._emitStatus('Post-meeting save error: ' + err.message);
-      this._emitRenderer('stopped', { meeting: latest, error: postStopError });
+      this._emitRenderer('stopped', { meeting: safeLatest, error: postStopError, saveError: true });
       throw err;
     }
 
-    this._emitRenderer('stopped', { meeting: latest, error: postStopError || undefined });
+    this._emitRenderer('stopped', {
+      meeting: latest,
+      error: postStopError || undefined,
+      saveError: hadSaveError || undefined
+    });
     return { ok: true, meeting: latest };
   }
 
@@ -988,7 +1074,7 @@ class MeetingCoordinator {
   }
 
   async renameSpeaker(id, speakerId, newName) {
-    const clean = String(newName || '').trim();
+    const clean = String(newName || '').trim().slice(0, 64);
     if (!clean) throw new Error('Speaker name cannot be empty');
     const meeting = await this._applyToFreshMeeting(id, (fresh, activeSess) => {
       if (!fresh.speakers?.[speakerId]) throw new Error('Speaker not found');
@@ -1050,7 +1136,8 @@ class MeetingCoordinator {
       segments: snap.segments,
       speakers: snap.speakers,
       participants: snap.participants,
-      notes: snap.notes
+      notes: snap.notes,
+      throwOnConfigError: true
     });
     let applied = [];
     const meeting = await this._applyToFreshMeeting(id, (fresh, activeSess) => {
@@ -1081,27 +1168,33 @@ class MeetingCoordinator {
     const snap = await this._readFreshIfExists(id);
     if (!snap) throw new Error('Meeting not found');
     const wasRecording = Boolean(this.session && this.session.meeting.id === id);
-    await this._applyToFreshMeeting(id, fresh => { fresh.status = 'summarizing'; return true; });
-    this._emitRenderer('summarizing', { meetingId: id });
+    this._summarizingIds.add(id);
     try {
-      const summary = await this.groq.generateSummary(snap);
-      const meeting = await this._applyToFreshMeeting(id, (fresh, activeSess) => {
-        fresh.summary = summary;
-        if (!fresh.hasCustomTitle && summary.suggestedTitle) {
-          fresh.title = summary.suggestedTitle;
-        }
-        fresh.status = activeSess ? 'recording' : 'ready';
-        return true;
-      });
-      if (meeting) this._emitRenderer('meeting_updated', { meeting });
-      return meeting;
-    } catch (err) {
-      const meeting = await this._applyToFreshMeeting(id, (fresh, activeSess) => {
-        fresh.status = (activeSess || wasRecording && this.session?.meeting?.id === id) ? 'recording' : 'ready';
-        return true;
-      }).catch(() => null);
-      if (meeting) this._emitRenderer('meeting_updated', { meeting });
-      throw err;
+      const marked = await this._applyToFreshMeeting(id, fresh => { fresh.status = 'summarizing'; return true; });
+      if (!marked) return null;
+      this._emitRenderer('summarizing', { meetingId: id });
+      try {
+        const summary = await this.groq.generateSummary(marked);
+        const meeting = await this._applyToFreshMeeting(id, (fresh, activeSess) => {
+          fresh.summary = summary;
+          if (!fresh.hasCustomTitle && summary.suggestedTitle) {
+            fresh.title = summary.suggestedTitle;
+          }
+          fresh.status = activeSess ? 'recording' : 'ready';
+          return true;
+        });
+        if (meeting) this._emitRenderer('meeting_updated', { meeting });
+        return meeting;
+      } catch (err) {
+        const meeting = await this._applyToFreshMeeting(id, (fresh, activeSess) => {
+          fresh.status = (activeSess || (wasRecording && this.session?.meeting?.id === id)) ? 'recording' : 'ready';
+          return true;
+        }).catch(() => ({ ...marked, status: (wasRecording && this.session?.meeting?.id === id) ? 'recording' : 'ready' }));
+        if (meeting) this._emitRenderer('meeting_updated', { meeting });
+        throw err;
+      }
+    } finally {
+      this._summarizingIds.delete(id);
     }
   }
 
@@ -1153,11 +1246,15 @@ class MeetingCoordinator {
   async exportMarkdownFile(id) {
     const { meeting } = await this._getMutableMeeting(id);
     const md = exportFullMarkdown(meeting);
-    const safeName = (meeting.title || meeting.id)
-      .replace(/[<>:"/\\|?*]+/g, '-')
+    let safeName = (meeting.title || meeting.id)
+      .replace(/[\x00-\x1f<>:"/\\|?*]+/g, '-')
       .replace(/\s+/g, ' ')
       .trim()
-      .slice(0, 80) || meeting.id;
+      .slice(0, 80)
+      .replace(/[. ]+$/g, '') || meeting.id;
+    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(safeName)) {
+      safeName = `meeting-${safeName}`;
+    }
     const win = this.getMainWindow();
     const res = await dialog.showSaveDialog(win || undefined, {
       title: 'Export Meeting Markdown',
@@ -1193,11 +1290,16 @@ class MeetingCoordinator {
   }
 
   syncConfig(cfg, dict) {
+    const prevEngine = this.cfg.engine || 'groq';
     if (cfg && typeof cfg === 'object') {
       this.cfg = { ...this.cfg, ...cfg };
     }
     if (Array.isArray(dict)) {
       this.dict = dict;
+    }
+    const nextEngine = this.cfg.engine || 'groq';
+    if (prevEngine === 'groq' && nextEngine !== 'groq') {
+      this.groq.abortAll?.(`Cloud Groq AI is disabled while Speech engine is set to "${nextEngine}".`);
     }
     this.floating.setOptions({
       enabled: this.cfg.meetingFloat !== false,
@@ -1236,7 +1338,7 @@ class MeetingCoordinator {
       return true;
     });
     ipcMain.handle('meetings.list', (_, q) => this.store.listMeetings(q || ''));
-    ipcMain.handle('meetings.get', (_, id) => this._getMutableMeeting(id).then(r => r.meeting));
+    ipcMain.handle('meetings.get', (_, id) => this._runMeetingOp(id, () => this._getMutableMeeting(id).then(r => r.meeting)));
     ipcMain.handle('meetings.delete', (_, id) => this.deleteMeeting(id));
     ipcMain.handle('meetings.updateMeta', (_, id, patch) => this.updateMeetingMeta(id, patch));
     ipcMain.handle('meetings.renameSpeaker', (_, id, spId, name) => this.renameSpeaker(id, spId, name));
@@ -1254,7 +1356,9 @@ class MeetingCoordinator {
     clearInterval(this._tickTimer);
     clearInterval(this._saveTimer);
     this._stopDetector();
+    this.groq.abortAll?.('Voxa is quitting');
     if (this.session) {
+      this.session.chunkQueue.length = 0;
       try { this.session.proc?.kill(); } catch {}
       try { this.session.socket?.destroy(); } catch {}
       try { this.session.tcpServer?.close(); } catch {}

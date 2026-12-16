@@ -11,6 +11,7 @@ $cs = @'
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -79,7 +80,7 @@ namespace VoxaDetector {
     [PreserveSig] int GetSessionInstanceIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
     [PreserveSig] int GetProcessId(out uint pRetVal);
     [PreserveSig] int IsSystemSoundsSession();
-    [PreserveSig] int SetDuckingPreference(bool optOut);
+    [PreserveSig] int SetDuckingPreference([MarshalAs(UnmanagedType.Bool)] bool optOut);
   }
 
   public static class Scanner {
@@ -88,10 +89,10 @@ namespace VoxaDetector {
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
-    [DllImport("user32.dll")] private static extern int GetWindowTextLength(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextLength(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
-    private static string JsonEsc(string s) {
+    public static string JsonEsc(string s) {
       if (s == null) return "";
       var sb = new StringBuilder(s.Length + 8);
       foreach (char c in s) {
@@ -106,12 +107,11 @@ namespace VoxaDetector {
       return sb.ToString();
     }
 
-    private static HashSet<uint> GetActiveSessionPids(int flow) {
+    private static HashSet<uint> GetActiveSessionPids(IMMDeviceEnumerator en, int flow) {
       var pids = new HashSet<uint>();
-      IMMDeviceEnumerator en = null;
+      if (en == null) return pids;
       IMMDeviceCollection col = null;
       try {
-        en = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
         if (en.EnumAudioEndpoints(flow, 1, out col) != 0 || col == null) return pids;
         uint devCount;
         col.GetCount(out devCount);
@@ -152,7 +152,6 @@ namespace VoxaDetector {
         }
       } catch {} finally {
         if (col != null) Marshal.ReleaseComObject(col);
-        if (en != null) Marshal.ReleaseComObject(en);
       }
       return pids;
     }
@@ -190,8 +189,19 @@ namespace VoxaDetector {
     }
 
     public static string SnapshotJson() {
-      var capPids = GetActiveSessionPids(1); // eCapture (mic)
-      var renPids = GetActiveSessionPids(0); // eRender (speakers)
+      HashSet<uint> capPids = null;
+      HashSet<uint> renPids = null;
+      IMMDeviceEnumerator en = null;
+      try {
+        en = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
+        capPids = GetActiveSessionPids(en, 1); // eCapture (mic)
+        renPids = GetActiveSessionPids(en, 0); // eRender (speakers)
+      } catch {
+        if (capPids == null) capPids = new HashSet<uint>();
+        if (renPids == null) renPids = new HashSet<uint>();
+      } finally {
+        if (en != null) Marshal.ReleaseComObject(en);
+      }
       var winTitles = GetVisibleWindowTitles();
 
       var procMap = new Dictionary<uint, string>();
@@ -232,6 +242,51 @@ namespace VoxaDetector {
       sb.Append("]}");
       return sb.ToString();
     }
+
+    private static volatile bool running = true;
+
+    public static void RunLoop(int intervalMs) {
+      int sleepMs = Math.Max(1000, intervalMs);
+      running = true;
+      var stopEvt = new ManualResetEventSlim(false);
+
+      Thread stdinThread = new Thread(delegate() {
+        try {
+          string line;
+          while ((line = Console.In.ReadLine()) != null) {
+            line = line.Trim().TrimStart('\uFEFF').Trim();
+            if (line == "STOP") break;
+          }
+        } catch {}
+        running = false;
+        try { stopEvt.Set(); } catch {}
+      });
+      stdinThread.IsBackground = true;
+      stdinThread.Start();
+
+      try {
+        while (running) {
+          string payload;
+          try {
+            payload = SnapshotJson();
+          } catch (Exception ex) {
+            payload = "{\"type\":\"error\",\"message\":\"" + JsonEsc(ex.Message) + "\"}";
+          }
+          try {
+            Console.WriteLine(payload);
+            Console.Out.Flush();
+          } catch (IOException) {
+            break;
+          } catch (ObjectDisposedException) {
+            break;
+          }
+          if (stopEvt.Wait(sleepMs)) break;
+        }
+      } finally {
+        running = false;
+        try { stopEvt.Set(); } catch {}
+      }
+    }
   }
 }
 '@
@@ -243,13 +298,4 @@ if ($Once) {
   exit 0
 }
 
-$running = $true
-while ($running) {
-  try {
-    Write-Output ([VoxaDetector.Scanner]::SnapshotJson())
-    [Console]::Out.Flush()
-  } catch {
-    Write-Output ('{"type":"error","message":"' + ($_.Exception.Message -replace '"','\"') + '"}')
-  }
-  Start-Sleep -Milliseconds ([Math]::Max(1000, $IntervalMs))
-}
+[VoxaDetector.Scanner]::RunLoop($IntervalMs)

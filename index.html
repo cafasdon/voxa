@@ -127,7 +127,7 @@ main{padding:clamp(20px,3vw,40px);max-width:1040px;width:100%}
     <div class="mtg-topbar">
       <div class="mtg-topbar-left">
         <h1>Meetings</h1>
-        <span class="mtg-status-msg" id="mtgStatusMsg"></span>
+        <span class="mtg-status-msg" id="mtgStatusMsg" role="status" aria-live="polite"></span>
       </div>
       <div class="mtg-topbar-right">
         <button type="button" class="mtg-btn primary" id="mtgStartBtn">● Start Meeting</button>
@@ -136,7 +136,7 @@ main{padding:clamp(20px,3vw,40px);max-width:1040px;width:100%}
       </div>
     </div>
 
-    <div class="mtg-detect-banner" id="mtgDetectBanner">
+    <div class="mtg-detect-banner" id="mtgDetectBanner" aria-live="polite">
       <p id="mtgDetectTxt"></p>
       <button type="button" class="mtg-btn primary sm" id="mtgDetectRec">● Record</button>
       <button type="button" class="mtg-btn sm" id="mtgDetectDis">Dismiss</button>
@@ -154,7 +154,7 @@ main{padding:clamp(20px,3vw,40px);max-width:1040px;width:100%}
 
     <div class="mtg-grid">
       <div class="mtg-list-col">
-        <input class="mtg-search" id="mtgSearch" placeholder="Search meetings, notes, transcript…">
+        <input class="mtg-search" id="mtgSearch" aria-label="Search meetings" placeholder="Search meetings, notes, transcript…">
         <div class="mtg-list" id="mtgList"></div>
       </div>
 
@@ -178,6 +178,7 @@ main{padding:clamp(20px,3vw,40px);max-width:1040px;width:100%}
               <input class="mtg-title-inp" id="mtgTitleInp" aria-label="Meeting title">
               <div class="mtg-header-acts">
                 <button type="button" class="mtg-btn sm" id="mtgCopySumBtn">Copy Summary</button>
+                <button type="button" class="mtg-btn sm" id="mtgCopyTrBtn">Copy Transcript</button>
                 <button type="button" class="mtg-btn sm" id="mtgCopyMdBtn">Copy MD</button>
                 <button type="button" class="mtg-btn sm" id="mtgExportBtn">Export .md</button>
               </div>
@@ -186,34 +187,34 @@ main{padding:clamp(20px,3vw,40px);max-width:1040px;width:100%}
             <div class="mtg-participants">
               <span class="mute small" style="font-size:12px">Participants:</span>
               <div id="mtgPartList" style="display:contents"></div>
-              <input class="mtg-part-inp" id="mtgPartAdd" placeholder="+ Add name (Enter)">
+              <input class="mtg-part-inp" id="mtgPartAdd" aria-label="Add participant" placeholder="+ Add name (Enter)">
             </div>
           </div>
 
           <div class="mtg-split">
             <div class="mtg-pane">
               <div class="mtg-pane-head">
-                <div class="mtg-subtabs">
-                  <button type="button" class="mtg-subtab on" data-mtab="notes">Notes</button>
-                  <button type="button" class="mtg-subtab" data-mtab="summary">Summary</button>
-                  <button type="button" class="mtg-subtab" data-mtab="ask">Ask Meeting</button>
+                <div class="mtg-subtabs" role="tablist" aria-label="Meeting sections">
+                  <button type="button" class="mtg-subtab on" role="tab" aria-selected="true" aria-controls="mtgTabNotes" data-mtab="notes">Notes</button>
+                  <button type="button" class="mtg-subtab" role="tab" aria-selected="false" aria-controls="mtgTabSummary" data-mtab="summary">Summary</button>
+                  <button type="button" class="mtg-subtab" role="tab" aria-selected="false" aria-controls="mtgTabAsk" data-mtab="ask">Ask Meeting</button>
                 </div>
                 <button type="button" class="mtg-btn sm" id="mtgGenSumBtn">Generate Summary</button>
               </div>
 
-              <div class="mtg-pane-body" id="mtgTabNotes">
-                <textarea class="mtg-notes-area" id="mtgNotesArea" placeholder="Type live notes here during your meeting…&#10;&#10;Your notes stay local and are blended into the post-meeting AI summary."></textarea>
+              <div class="mtg-pane-body" id="mtgTabNotes" role="tabpanel">
+                <textarea class="mtg-notes-area" id="mtgNotesArea" aria-label="Meeting notes" placeholder="Type live notes here during your meeting…&#10;&#10;Your notes stay local and are blended into the post-meeting AI summary."></textarea>
                 <div class="mtg-notes-foot">
                   <span>Auto-saved locally under ~/.voxa/meetings/</span>
                   <span id="mtgNotesSaved">Saved</span>
                 </div>
               </div>
 
-              <div class="mtg-pane-body" id="mtgTabSummary" style="display:none">
+              <div class="mtg-pane-body" id="mtgTabSummary" role="tabpanel" style="display:none">
                 <div id="mtgSummaryBody" style="display:grid;gap:14px"></div>
               </div>
 
-              <div class="mtg-pane-body" id="mtgTabAsk" style="display:none">
+              <div class="mtg-pane-body" id="mtgTabAsk" role="tabpanel" style="display:none">
                 <div class="mtg-qa-chips" id="mtgQaChips">
                   <button type="button" class="mtg-qa-chip" data-ask-q="What are my action items from this meeting?">My action items</button>
                   <button type="button" class="mtg-qa-chip" data-ask-q="What key decisions were made?">Key decisions</button>
@@ -222,7 +223,7 @@ main{padding:clamp(20px,3vw,40px);max-width:1040px;width:100%}
                 </div>
                 <div class="mtg-qa-list" id="mtgQaList"></div>
                 <form class="mtg-qa-form" id="mtgAskForm">
-                  <input id="mtgAskInp" placeholder="Ask anything about this meeting…" autocomplete="off">
+                  <input id="mtgAskInp" aria-label="Ask a question about this meeting" placeholder="Ask anything about this meeting…" autocomplete="off">
                   <button type="submit" class="mtg-btn primary sm" id="mtgAskBtn">Ask</button>
                 </form>
               </div>
@@ -230,22 +231,22 @@ main{padding:clamp(20px,3vw,40px);max-width:1040px;width:100%}
 
             <div class="mtg-pane">
               <div class="mtg-pane-head">
-                <div style="display:flex;align-items:center;gap:8px">
+                <div class="mtg-pane-acts">
                   <strong style="font-size:14px">Live Transcript</strong>
                   <span class="mute small" id="mtgSegCount" style="font-size:12px"></span>
                 </div>
-                <div style="display:flex;align-items:center;gap:6px">
+                <div class="mtg-pane-acts">
                   <button type="button" class="mtg-btn sm" id="mtgIdSpeakersBtn" title="Identify speaker names from spoken introductions and participant list">✨ Identify Speakers</button>
-                  <input class="mtg-tr-filter" id="mtgTrFilter" placeholder="Filter lines…">
+                  <input class="mtg-tr-filter" id="mtgTrFilter" aria-label="Filter transcript lines" placeholder="Filter lines…">
                 </div>
               </div>
 
               <div class="mtg-speaker-bar" id="mtgSpeakerBar"></div>
 
               <div class="mtg-rename-bar" id="mtgRenameBar">
-                <input id="mtgRenameInp" placeholder="Speaker name">
+                <input id="mtgRenameInp" aria-label="Speaker name" placeholder="Speaker name">
                 <button type="button" class="mtg-btn primary sm" id="mtgRenameSave">Rename</button>
-                <select id="mtgMergeSel"></select>
+                <select id="mtgMergeSel" aria-label="Merge speaker into"></select>
                 <button type="button" class="mtg-btn sm" id="mtgMergeBtn">Merge</button>
                 <button type="button" class="mtg-btn sm" id="mtgRenameCancel">Cancel</button>
               </div>
@@ -462,9 +463,9 @@ document.addEventListener('click',e=>{const b=e.target.closest('[data-mode]');if
 function renderRows(){
  $('#dictRows').innerHTML=st.dict.map((d,i)=>`<div class="row"><input value="${esc(d.from)}" data-d="${i}" data-k="from"><input value="${esc(d.to)}" data-d="${i}" data-k="to"><button data-dx="${i}">Remove</button></div>`).join('')||'<div class="empty">No words yet.</div>';
  $('#snipRows').innerHTML=st.snips.map((d,i)=>`<div class="row"><input value="${esc(d.trigger)}" data-s="${i}" data-k="trigger"><input value="${esc(d.text)}" data-s="${i}" data-k="text"><button data-sx="${i}">Remove</button></div>`).join('')||'<div class="empty">No snippets yet.</div>'}
-document.addEventListener('change',e=>{const t=e.target;if(t.dataset.d){st.dict[t.dataset.d][t.dataset.k]=t.value;save()}if(t.dataset.s){st.snips[t.dataset.s][t.dataset.k]=t.value;save()}});
-document.addEventListener('click',e=>{const a=e.target.closest('[data-dx]'),b=e.target.closest('[data-sx]');if(a){st.dict.splice(+a.dataset.dx,1);save();renderRows()}if(b){st.snips.splice(+b.dataset.sx,1);save();renderRows()}});
-$('#dictAdd').onsubmit=e=>{e.preventDefault();st.dict.unshift({from:$('#dFrom').value.trim(),to:$('#dTo').value.trim()});$('#dFrom').value=$('#dTo').value='';save();renderRows()};
+document.addEventListener('change',e=>{const t=e.target;if(t.dataset.d){st.dict[t.dataset.d][t.dataset.k]=t.value;save();window.__voxaOnConfigChanged?.()}if(t.dataset.s){st.snips[t.dataset.s][t.dataset.k]=t.value;save()}});
+document.addEventListener('click',e=>{const a=e.target.closest('[data-dx]'),b=e.target.closest('[data-sx]');if(a){st.dict.splice(+a.dataset.dx,1);save();renderRows();window.__voxaOnConfigChanged?.()}if(b){st.snips.splice(+b.dataset.sx,1);save();renderRows()}});
+$('#dictAdd').onsubmit=e=>{e.preventDefault();st.dict.unshift({from:$('#dFrom').value.trim(),to:$('#dTo').value.trim()});$('#dFrom').value=$('#dTo').value='';save();renderRows();window.__voxaOnConfigChanged?.()};
 $('#snipAdd').onsubmit=e=>{e.preventDefault();st.snips.unshift({trigger:$('#sTrig').value.trim(),text:$('#sText').value});$('#sTrig').value=$('#sText').value='';save();renderRows()};
 function bindSettings(){const c=st.cfg;
  for(const k of ['engine','groqKey','localCmd','lang','wake'])$('#'+k).value=c[k];
@@ -876,7 +877,7 @@ async function perms(){if(!D?.permissions){$('#perms').innerHTML='<span>Desktop 
  $('#perms').innerHTML=['full-access'].map(k=>`<span>${esc(k.replace('-',' '))}: ${esc(p[k]||'?')}</span>`).join('')}
 async function grant(){try{await D.permissions.request(['full-access'])}catch(e){toast('Permission request failed: '+e.message)}await boot2()}
 async function boot2(){try{plat=await D.os.platform()}catch{}await perms();
- if(!full&&D?.permissions){try{await D.permissions.request(['full-access']);await perms()}catch(e){log('permission prompt: '+e.message)}}if(full){try{home=(await D.os.homedir()).replace(/\\/g,'/');dir=home+'/.voxa';await D.fs.mkdir(dir,{recursive:true});$('#dirLbl').textContent='Data folder: '+dir;await load();bindSettings();renderChips();renderRows();renderRecent();window.__voxaOnConfigLoaded?.()}catch(e){console.error(e)}}
+ if(!full&&D?.permissions){try{await D.permissions.request(['full-access']);await perms()}catch(e){log('permission prompt: '+e.message)}}if(full){try{home=(await D.os.homedir()).replace(/\\/g,'/');dir=home+'/.voxa';await D.fs.mkdir(dir,{recursive:true});$('#dirLbl').textContent='Data folder: '+dir;await load();bindSettings();renderChips();renderRows();renderRecent();window.__voxaConfigLoaded=true;window.__voxaOnConfigLoaded?.()}catch(e){console.error(e)}}
  await startWatcher();startOverlay();showKey();setTray();status()}
 $('#permBtn').onclick=()=>D?.permissions?grant():toast('Install the desktop app first.');
 $('#manageBtn').onclick=()=>D?.permissions?D.permissions.manage().then(boot2).catch(e=>toast(e.message)):toast('Install the desktop app first.');

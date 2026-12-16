@@ -43,6 +43,7 @@ class TrackVadState {
     this.speechFrames = 0;
     this.trailingSilence = 0;
     this.bleedFrames = 0;
+    this.bleedFramesAtLastVoice = 0;
     this.peakRms = 0;
   }
 
@@ -65,6 +66,7 @@ class TrackVadState {
         this.speechFrames = 1;
         this.trailingSilence = 0;
         this.bleedFrames = 0;
+        this.bleedFramesAtLastVoice = 0;
         this.peakRms = rms;
         this.preRoll = [];
       } else {
@@ -79,6 +81,7 @@ class TrackVadState {
     if (isVoice) {
       this.speechFrames++;
       this.trailingSilence = 0;
+      this.bleedFramesAtLastVoice = this.bleedFrames;
       if (rms > this.peakRms) this.peakRms = rms;
     } else {
       this.trailingSilence++;
@@ -127,7 +130,7 @@ class TrackVadState {
     const totalFrames = this.frames.length;
 
     let chunk = null;
-    const mostlyBleed = this.bleedFrames > this.speechFrames * 1.5;
+    const mostlyBleed = this.bleedFramesAtLastVoice > this.speechFrames * 1.5;
     if (emitCount > 0 && speechSec >= this.minSpeechSec && !mostlyBleed) {
       const slice = this.frames.slice(0, emitCount);
       const pcm = concatInt16(slice);
@@ -151,6 +154,7 @@ class TrackVadState {
       this.speechFrames = Math.round(overlap.length * 0.5);
       this.trailingSilence = 0;
       this.bleedFrames = 0;
+      this.bleedFramesAtLastVoice = 0;
       this.inSpeech = true;
     } else {
       this.inSpeech = false;
@@ -158,6 +162,7 @@ class TrackVadState {
       this.speechFrames = 0;
       this.trailingSilence = 0;
       this.bleedFrames = 0;
+      this.bleedFramesAtLastVoice = 0;
       this.peakRms = 0;
       this.preRoll = [];
     }
