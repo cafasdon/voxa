@@ -1,0 +1,1288 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const net = require('net');
+const cp = require('child_process');
+const crypto = require('crypto');
+const { ipcMain, dialog } = require('electron');
+
+const { DualTrackChunker } = require('./chunker');
+const { MeetingDiarizer } = require('./diarizer');
+const { MeetingDetectionTracker } = require('./detector-classifier');
+const { GroqMeetingClient } = require('./groq-client');
+const {
+  MeetingStore,
+  createMeetingId,
+  exportFullMarkdown,
+  exportSummaryMarkdown,
+  exportTranscriptMarkdown
+} = require('./store');
+const { FloatingMeetingWindow } = require('./floating-window');
+
+class MeetingCoordinator {
+  constructor(opts = {}) {
+    this.getMainWindow = opts.getMainWindow || (() => null);
+    this.showMainWindow = opts.showMainWindow || (() => {});
+    this.onTrayUpdate = opts.onTrayUpdate || (() => {});
+    this.voxaDir = opts.voxaDir || path.join(os.homedir(), '.voxa');
+    this.helperDir = path.join(this.voxaDir, 'helpers');
+    this.store = new MeetingStore(opts.meetingsDir || path.join(this.voxaDir, 'meetings'));
+
+    this.cfg = {
+      engine: 'groq',
+      groqKey: '',
+      localCmd: '',
+      lang: 'auto',
+      mic: '',
+      meetingDetect: 'prompt',          // 'prompt' | 'auto' | 'manual'
+      meetingMeName: 'Me',
+      meetingFloat: true,
+      meetingHideFromShare: true,
+      meetingBleedSuppress: true,
+      meetingAutoSummarize: true,
+      meetingRenderDevice: ''
+    };
+    this.dict = [];
+
+    this.groq = new GroqMeetingClient({
+      getConfig: () => this.cfg,
+      onUsage: secs => this._emitRenderer('usage', { secs, t: Date.now() }),
+      onStatus: msg => this._emitStatus(msg)
+    });
+
+    this.floating = new FloatingMeetingWindow({
+      enabled: true,
+      hideFromShare: true,
+      onAction: (name, data) => this._handleFloatAction(name, data)
+    });
+
+    this.detectorProc = null;
+    this.detectorTracker = new MeetingDetectionTracker();
+    this.pendingPrompt = null;
+
+    // Active recording state
+    this.session = null;
+    this._startPromise = null;
+    this._meetingLocks = new Map();
+    this._saveTimer = null;
+    this._tickTimer = null;
+    this._ipcRegistered = false;
+  }
+
+  /**
+   * Per-meeting mutex serializing read-modify-write and delete operations on the same ID.
+   */
+  _runMeetingOp(id, fn) {
+    const prev = this._meetingLocks.get(id) || Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    this._meetingLocks.set(id, next);
+    const clear = () => {
+      if (this._meetingLocks.get(id) === next) this._meetingLocks.delete(id);
+    };
+    next.then(clear, clear);
+    return next;
+  }
+
+  _canUseGroq() {
+    const engine = this.cfg.engine || 'groq';
+    return engine === 'groq' && /^[A-Za-z0-9_\-]{20,}$/.test(String(this.cfg.groqKey || '').trim());
+  }
+
+  _assertEngineReady() {
+    const engine = this.cfg.engine || 'groq';
+    if (engine === 'groq') {
+      if (!/^[A-Za-z0-9_\-]{20,}$/.test(String(this.cfg.groqKey || '').trim())) {
+        throw new Error('Add a valid Groq API key in Settings before recording a meeting.');
+      }
+      return;
+    }
+    if (engine === 'local') {
+      if (!String(this.cfg.localCmd || '').trim()) {
+        throw new Error('Configure a Local Whisper command in Settings before recording a meeting.');
+      }
+      return;
+    }
+    throw new Error(`Speech engine "${engine}" cannot record meetings. Switch to Groq or Local Whisper in Settings.`);
+  }
+
+  hasActiveWork() {
+    return Boolean(this.session);
+  }
+
+  _recomputeSpeakerCounts(meeting, diarizer) {
+    const counts = {};
+    for (const seg of meeting.segments || []) {
+      counts[seg.speakerId] = (counts[seg.speakerId] || 0) + 1;
+    }
+    for (const sp of Object.values(meeting.speakers || {})) {
+      sp.segmentCount = counts[sp.id] || 0;
+    }
+    if (diarizer) {
+      for (const sp of Object.values(diarizer.speakers || {})) {
+        sp.segmentCount = counts[sp.id] || 0;
+      }
+    }
+  }
+
+  init() {
+    this._loadConfigFromDisk();
+    this._recoverInterruptedMeetings().catch(() => {});
+    this._registerIpc();
+    this._syncDetector();
+  }
+
+  async _recoverInterruptedMeetings() {
+    const idx = await this.store.readIndex();
+    for (const item of idx) {
+      if (item.status === 'recording' || item.status === 'summarizing') {
+        try {
+          await this._applyToFreshMeeting(item.id, fresh => {
+            if (fresh.status !== 'recording' && fresh.status !== 'summarizing') return false;
+            fresh.status = 'ready';
+            if (!fresh.endedAt) fresh.endedAt = Date.now();
+            return true;
+          });
+        } catch {}
+      }
+    }
+  }
+
+  _loadConfigFromDisk() {
+    try {
+      const raw = fs.readFileSync(path.join(this.voxaDir, 'voxa-data.json'), 'utf8').replace(/^\uFEFF/, '');
+      const parsed = JSON.parse(raw);
+      if (parsed?.cfg) this.cfg = { ...this.cfg, ...parsed.cfg };
+      if (Array.isArray(parsed?.dict)) this.dict = parsed.dict;
+      this.floating.setOptions({
+        enabled: this.cfg.meetingFloat !== false,
+        hideFromShare: this.cfg.meetingHideFromShare !== false
+      });
+    } catch {}
+  }
+
+  _ensureHelperScript(name) {
+    const src = path.join(__dirname, name);
+    const dst = path.join(this.helperDir, name);
+    fs.mkdirSync(this.helperDir, { recursive: true });
+    const content = fs.readFileSync(src, 'utf8');
+    let existing = null;
+    try { existing = fs.readFileSync(dst, 'utf8'); } catch {}
+    if (existing !== content) {
+      fs.writeFileSync(dst, content, 'utf8');
+    }
+    return dst;
+  }
+
+  _emitRenderer(type, payload = {}) {
+    const win = this.getMainWindow();
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send('meetings:event', { type, ...payload });
+    }
+  }
+
+  _emitStatus(message) {
+    this._emitRenderer('status', {
+      message,
+      meetingId: this.session?.meeting?.id || null
+    });
+  }
+
+  getActiveState() {
+    if (!this.session) {
+      return {
+        active: false,
+        paused: false,
+        meetingId: null,
+        elapsedSec: 0,
+        pendingChunks: 0,
+        pendingPrompt: this.pendingPrompt
+      };
+    }
+    return {
+      active: true,
+      paused: this.session.paused,
+      meetingId: this.session.meeting.id,
+      title: this.session.meeting.title,
+      app: this.session.meeting.app,
+      elapsedSec: this._getElapsedSec(),
+      pendingChunks: this.session.pendingChunks,
+      captureDevices: this.session.captureDevices,
+      pendingPrompt: null
+    };
+  }
+
+  _getElapsedSec() {
+    if (!this.session) return 0;
+    const base = this.session.accumulatedSec;
+    if (this.session.paused || !this.session.resumedAt) return base;
+    return base + (Date.now() - this.session.resumedAt) / 1000;
+  }
+
+  /* ---------- Auto-Detection ---------- */
+
+  _syncDetector() {
+    if (process.platform !== 'win32') return;
+    const mode = this.cfg.meetingDetect || 'prompt';
+    if (mode === 'manual') {
+      this._stopDetector();
+      if (this.pendingPrompt) {
+        this.pendingPrompt = null;
+        if (!this.session) this.floating.hide();
+      }
+      return;
+    }
+    if (this.detectorProc) return;
+
+    try {
+      const scriptPath = this._ensureHelperScript('detector.ps1');
+      const p = cp.spawn('powershell', [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, '-IntervalMs', '4000'
+      ], { windowsHide: true });
+      this.detectorProc = p;
+      let buf = '';
+      p.stdout.setEncoding('utf8');
+      p.stdout.on('data', chunk => {
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          try {
+            const snap = JSON.parse(line);
+            if (snap.type === 'scan') this._onDetectorScan(snap);
+          } catch {}
+        }
+      });
+      p.on('exit', () => {
+        if (this.detectorProc === p) this.detectorProc = null;
+      });
+      p.on('error', () => {
+        if (this.detectorProc === p) this.detectorProc = null;
+      });
+    } catch (err) {
+      this._emitStatus('Meeting detector could not start: ' + err.message);
+    }
+  }
+
+  _stopDetector() {
+    if (this.detectorProc) {
+      const p = this.detectorProc;
+      this.detectorProc = null;
+      try { p.kill(); } catch {}
+    }
+  }
+
+  _onDetectorScan(snap) {
+    const ev = this.detectorTracker.update(snap);
+    if (!ev) return;
+
+    if (ev.type === 'detected') {
+      if (this.session) return; // already recording
+      const mode = this.cfg.meetingDetect || 'prompt';
+      if (mode === 'auto') {
+        this.startMeeting({
+          title: ev.meeting.title,
+          app: ev.meeting.app,
+          detectedSessionKey: ev.meeting.sessionKey
+        }).catch(err => this._emitStatus('Auto-record failed: ' + err.message));
+      } else if (mode === 'prompt') {
+        this.pendingPrompt = ev.meeting;
+        this.floating.update({
+          mode: 'prompt',
+          app: ev.meeting.app,
+          title: ev.meeting.title,
+          sessionKey: ev.meeting.sessionKey
+        });
+        this._emitRenderer('detected', { meeting: ev.meeting });
+      }
+    } else if (ev.type === 'ended') {
+      if (this.pendingPrompt && this.pendingPrompt.sessionKey === ev.meeting.sessionKey) {
+        this.pendingPrompt = null;
+        if (!this.session) this.floating.hide();
+        this._emitRenderer('prompt_cleared', {});
+      } else if (this.session && this.session.detectedSessionKey === ev.meeting.sessionKey && !this.session.callEndIgnored) {
+        this.session.callEndedBanner = true;
+        this.floating.update({
+          mode: 'call_ended',
+          meetingId: this.session.meeting.id
+        });
+        this._emitRenderer('call_ended_hint', { meetingId: this.session.meeting.id, app: ev.meeting.app });
+      }
+    }
+  }
+
+  _handleFloatAction(name, data) {
+    if (name === 'accept_prompt') {
+      this.pendingPrompt = null;
+      this.startMeeting({
+        title: data?.title || data?.app || 'Meeting',
+        app: data?.app || '',
+        detectedSessionKey: data?.sessionKey || null
+      }).catch(err => this._emitStatus('Could not start recording: ' + err.message));
+    } else if (name === 'dismiss_prompt') {
+      this.pendingPrompt = null;
+      if (data?.sessionKey) this.detectorTracker.dismiss(data.sessionKey);
+      if (!this.session) this.floating.hide();
+      this._emitRenderer('prompt_cleared', {});
+    } else if (name === 'pause') {
+      this.pauseMeeting();
+    } else if (name === 'resume') {
+      this.resumeMeeting();
+    } else if (name === 'stop') {
+      this.stopMeeting().catch(err => this._emitStatus('Stop error: ' + err.message));
+    } else if (name === 'keep_recording') {
+      if (this.session) {
+        this.session.callEndedBanner = false;
+        this.session.callEndIgnored = true;
+        this._pushFloatingRecordingState();
+        this._emitRenderer('call_ended_cleared', { meetingId: this.session.meeting.id });
+      }
+    } else if (name === 'open_notes') {
+      this.showMainWindow();
+      this._emitRenderer('open_meeting', { meetingId: this.session?.meeting?.id || null });
+    }
+  }
+
+  /* ---------- Live Recording Lifecycle ---------- */
+
+  async startMeeting(opts = {}) {
+    if (this._startPromise) {
+      return this._startPromise;
+    }
+    if (this.session) {
+      if (this.session.stopping) {
+        throw new Error('Previous meeting is still finalizing — try again in a moment.');
+      }
+      return { ok: true, alreadyActive: true, meeting: this.session.meeting };
+    }
+    if (process.platform !== 'win32') {
+      throw new Error('Dual-channel WASAPI meeting capture is currently supported on Windows.');
+    }
+    this._assertEngineReady();
+
+    this._startPromise = this._startMeetingInternal(opts).finally(() => {
+      this._startPromise = null;
+    });
+    return this._startPromise;
+  }
+
+  async _startMeetingInternal(opts = {}) {
+    const now = new Date();
+    const id = createMeetingId(now);
+    const defaultTitle = opts.title?.trim() || `Meeting · ${now.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`;
+    const hasCustomTitle = Boolean(opts.title?.trim());
+
+    const diarizer = new MeetingDiarizer({ meName: this.cfg.meetingMeName || 'Me' });
+    const chunker = new DualTrackChunker({
+      bleedSuppression: this.cfg.meetingBleedSuppress !== false
+    });
+
+    const meeting = {
+      id,
+      title: defaultTitle,
+      hasCustomTitle,
+      app: opts.app || '',
+      createdAt: now.getTime(),
+      endedAt: null,
+      durationSec: 0,
+      status: 'recording',
+      participants: Array.isArray(opts.participants) ? opts.participants.filter(Boolean) : [],
+      speakers: diarizer.getSpeakers(),
+      segments: [],
+      notes: opts.notes || '',
+      summary: null,
+      qa: []
+    };
+
+    const token = crypto.randomBytes(16).toString('hex');
+    const tcpServer = net.createServer();
+
+    const session = {
+      meeting,
+      diarizer,
+      chunker,
+      tcpServer,
+      socket: null,
+      proc: null,
+      paused: false,
+      accumulatedSec: 0,
+      resumedAt: Date.now(),
+      pendingChunks: 0,
+      chunkQueue: [],
+      activeWorkers: 0,
+      drainWaiters: [],
+      drainPromise: null,
+      segSeq: 0,
+      lastLevels: { micLevel: 0, sysLevel: 0, micActive: false, sysActive: false },
+      captureDevices: {},
+      detectedSessionKey: opts.detectedSessionKey || null,
+      callEndedBanner: false,
+      callEndIgnored: false,
+      stopping: false
+    };
+
+    const rollback = async () => {
+      clearInterval(this._tickTimer); this._tickTimer = null;
+      clearInterval(this._saveTimer); this._saveTimer = null;
+      try { session.proc?.kill(); } catch {}
+      try { session.socket?.destroy(); } catch {}
+      try { session.tcpServer?.close(); } catch {}
+      if (this.session === session) this.session = null;
+      this.floating.hide();
+      this.onTrayUpdate(false);
+    };
+
+    try {
+      // Prepare helper script BEFORE creating meeting record or listening
+      const scriptPath = this._ensureHelperScript('capture.ps1');
+      await this.store.saveMeeting(meeting);
+      this.pendingPrompt = null;
+      this.session = session;
+
+      // Bind chunker events
+      chunker.on('chunk', chunk => this._onSpeechChunk(session, chunk));
+      chunker.on('levels', lv => {
+        if (this.session !== session || session.paused || session.stopping) return;
+        session.lastLevels = lv;
+        this._emitRenderer('levels', {
+          meetingId: meeting.id,
+          ...lv,
+          elapsedSec: this._getElapsedSec(),
+          pendingChunks: session.pendingChunks
+        });
+        if (!session.callEndedBanner) {
+          this._pushFloatingRecordingState();
+        }
+      });
+
+      // Listen on local loopback ephemeral port
+      const port = await new Promise((resolve, reject) => {
+        tcpServer.once('error', reject);
+        tcpServer.listen(0, '127.0.0.1', () => resolve(tcpServer.address().port));
+      });
+
+      tcpServer.on('connection', sock => {
+        if (session.socket || session.stopping) {
+          sock.destroy();
+          return;
+        }
+        session.socket = sock;
+        let authed = false;
+        let headBuf = Buffer.alloc(0);
+
+        sock.on('data', data => {
+          if (session.stopping) return;
+          // Always process the auth line first even if paused before packet 1
+          if (!authed) {
+            headBuf = Buffer.concat([headBuf, data]);
+            const nl = headBuf.indexOf(10);
+            if (nl < 0) {
+              if (headBuf.length > 128) sock.destroy();
+              return;
+            }
+            const got = headBuf.subarray(0, nl).toString('ascii').trim();
+            if (got !== token) {
+              sock.destroy();
+              return;
+            }
+            authed = true;
+            const rest = headBuf.subarray(nl + 1);
+            headBuf = Buffer.alloc(0);
+            if (rest.length && !session.paused) session.chunker.pushStreamBytes(rest);
+            return;
+          }
+          if (session.paused) return;
+          session.chunker.pushStreamBytes(data);
+        });
+
+        sock.on('error', () => {});
+      });
+
+      // Spawn WASAPI capture helper
+      const args = [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath,
+        '-Port', String(port),
+        '-Token', token,
+        '-Mic', this.cfg.mic || 'default',
+        '-Render', this.cfg.meetingRenderDevice || 'default'
+      ];
+      const proc = cp.spawn('powershell', args, { windowsHide: true });
+      session.proc = proc;
+
+      let outBuf = '';
+      proc.stdout.setEncoding('utf8');
+      proc.stdout.on('data', data => {
+        outBuf += data;
+        let idx;
+        while ((idx = outBuf.indexOf('\n')) >= 0) {
+          const line = outBuf.slice(0, idx).trim();
+          outBuf = outBuf.slice(idx + 1);
+          if (!line) continue;
+          try {
+            const ev = JSON.parse(line);
+            if (ev.type === 'track_ready') {
+              session.captureDevices[ev.track] = ev.device;
+              this._emitRenderer('capture_info', {
+                meetingId: meeting.id,
+                devices: session.captureDevices
+              });
+            } else if (ev.type === 'warn') {
+              this._emitStatus(`Audio (${ev.track}): ${ev.message}`);
+            }
+          } catch {}
+        }
+      });
+      proc.stderr.setEncoding('utf8');
+      proc.stderr.on('data', errText => {
+        const msg = errText.trim();
+        if (msg) this._emitStatus('Capture helper: ' + msg.slice(0, 180));
+      });
+      proc.on('error', err => {
+        if (this.session === session && !session.stopping) {
+          this._emitStatus('Capture helper failed to start: ' + err.message);
+          this.stopMeeting().catch(() => {});
+        }
+      });
+      proc.on('exit', code => {
+        if (this.session === session && !session.stopping) {
+          this._emitStatus(`Audio capture stopped unexpectedly (code ${code}). Saving meeting…`);
+          this.stopMeeting().catch(() => {});
+        }
+      });
+
+      // Periodic timer tick (keeps elapsed display smooth even during pure silence)
+      this._tickTimer = setInterval(() => {
+        if (this.session !== session || session.stopping) return;
+        if (!session.paused) {
+          session.meeting.durationSec = Math.round(this._getElapsedSec());
+          if (!session.callEndedBanner) this._pushFloatingRecordingState();
+        }
+      }, 1000);
+
+      // Periodic crash-safe auto-save every 5 seconds
+      this._saveTimer = setInterval(() => {
+        if (this.session === session && !session.stopping) {
+          session.meeting.durationSec = Math.round(this._getElapsedSec());
+          this.store.saveMeeting(session.meeting).catch(err => {
+            this._emitStatus('Auto-save failed: ' + err.message);
+          });
+        }
+      }, 5000);
+
+      this._pushFloatingRecordingState();
+      this.onTrayUpdate(true);
+      this._emitRenderer('started', { meeting });
+      return { ok: true, meeting };
+    } catch (err) {
+      await rollback();
+      await this.store.deleteMeeting(id).catch(() => {});
+      throw err;
+    }
+  }
+
+  _pushFloatingRecordingState() {
+    if (!this.session || this.session.stopping) return;
+    this.floating.update({
+      mode: this.session.paused ? 'paused' : 'recording',
+      meetingId: this.session.meeting.id,
+      elapsedSec: this._getElapsedSec(),
+      micLevel: this.session.paused ? 0 : (this.session.lastLevels?.micLevel || 0),
+      sysLevel: this.session.paused ? 0 : (this.session.lastLevels?.sysLevel || 0)
+    });
+  }
+
+  pauseMeeting() {
+    if (!this.session || this.session.paused || this.session.stopping) return { ok: false };
+    this.session.accumulatedSec = this._getElapsedSec();
+    this.session.resumedAt = null;
+    this.session.paused = true;
+    this.session.chunker.flush();
+    try { this.session.proc?.stdin?.write('PAUSE\n'); } catch {}
+    this._pushFloatingRecordingState();
+    this._emitRenderer('paused', { meetingId: this.session.meeting.id, elapsedSec: this.session.accumulatedSec });
+    return { ok: true };
+  }
+
+  resumeMeeting() {
+    if (!this.session || !this.session.paused || this.session.stopping) return { ok: false };
+    this.session.paused = false;
+    this.session.resumedAt = Date.now();
+    try { this.session.proc?.stdin?.write('RESUME\n'); } catch {}
+    this._pushFloatingRecordingState();
+    this._emitRenderer('resumed', { meetingId: this.session.meeting.id, elapsedSec: this.session.accumulatedSec });
+    return { ok: true };
+  }
+
+  _buildWhisperPrompt(meeting) {
+    const terms = (this.dict || []).map(d => d.to).filter(Boolean).join(', ');
+    const participants = (meeting.participants || []).join(', ');
+    const tail = (meeting.segments || []).slice(-3).map(s => s.text).join(' ').slice(-220);
+    return [terms, participants, tail].filter(Boolean).join('. ').replace(/[\r\n]+/g, ' ').slice(0, 480);
+  }
+
+  _coalesceChunks(prev, next) {
+    const gapSec = Math.max(0, next.startSec - prev.endSec);
+    const totalSpan = next.endSec - prev.startSec;
+    if (prev.track !== next.track || totalSpan > 25.0 || gapSec > 10.0) return null;
+    const gapSamples = Math.round(gapSec * 16000);
+    const combinedLen = prev.pcm.length + gapSamples + next.pcm.length;
+    if (combinedLen > 25 * 16000) return null;
+    const pcm = new Int16Array(combinedLen);
+    pcm.set(prev.pcm, 0);
+    pcm.set(next.pcm, prev.pcm.length + gapSamples);
+    return {
+      ...prev,
+      endSec: next.endSec,
+      durationSec: combinedLen / 16000,
+      speechSec: (prev.speechSec || 0) + (next.speechSec || 0),
+      rms: Math.max(prev.rms || 0, next.rms || 0),
+      peakRms: Math.max(prev.peakRms || 0, next.peakRms || 0),
+      pcm
+    };
+  }
+
+  _updateQueueCount(session) {
+    session.pendingChunks = session.chunkQueue.length + session.activeWorkers;
+    this._emitRenderer('queue', { meetingId: session.meeting.id, pendingChunks: session.pendingChunks });
+    if (session.pendingChunks === 0 && session.drainWaiters.length) {
+      const waiters = session.drainWaiters.splice(0);
+      for (const w of waiters) w();
+    }
+  }
+
+  _waitChunksDrained(session) {
+    if (session.chunkQueue.length === 0 && session.activeWorkers === 0) {
+      return Promise.resolve();
+    }
+    return new Promise(res => session.drainWaiters.push(res));
+  }
+
+  _onSpeechChunk(session, chunk) {
+    if (this.session !== session) return;
+
+    // Coalesce with the latest waiting chunk of the same track (up to 25s) so sustained
+    // rapid-fire back-and-forth exchanges never exceed Groq's 18 RPM cap or drop speech
+    let merged = false;
+    for (let i = session.chunkQueue.length - 1; i >= 0; i--) {
+      if (session.chunkQueue[i].track === chunk.track) {
+        const combined = this._coalesceChunks(session.chunkQueue[i], chunk);
+        if (combined) {
+          session.chunkQueue[i] = combined;
+          merged = true;
+        }
+        break;
+      }
+    }
+
+    if (!merged) {
+      if (session.chunkQueue.length >= 48) {
+        this._emitStatus('Transcription queue is backed up — dropping oldest queued chunk.');
+        session.chunkQueue.shift();
+      }
+      session.chunkQueue.push(chunk);
+    }
+
+    this._updateQueueCount(session);
+    this._pumpChunkQueue(session);
+  }
+
+  _pumpChunkQueue(session) {
+    const maxWorkers = this.groq.maxConcurrency || 2;
+    while (session.activeWorkers < maxWorkers && session.chunkQueue.length > 0) {
+      const chunk = session.chunkQueue.shift();
+      session.activeWorkers++;
+      this._updateQueueCount(session);
+
+      (async () => {
+        try {
+          const prompt = this._buildWhisperPrompt(session.meeting);
+          const res = await this.groq.transcribeChunk(chunk, { prompt });
+          if (!res.segments || res.segments.length === 0) return;
+
+          const attributed = session.diarizer.assignWhisperSegments(chunk, res.segments);
+          if (!attributed.length) return;
+
+          const added = [];
+          for (const seg of attributed) {
+            const entry = {
+              id: `seg_${++session.segSeq}`,
+              speakerId: seg.speakerId,
+              track: seg.track,
+              startSec: Number(seg.startSec.toFixed(2)),
+              endSec: Number(seg.endSec.toFixed(2)),
+              text: seg.text,
+              ts: Date.now()
+            };
+            session.meeting.segments.push(entry);
+            added.push(entry);
+          }
+
+          // Keep chronological order across mic & sys tracks
+          session.meeting.segments.sort((a, b) => a.startSec - b.startSec);
+          session.meeting.speakers = session.diarizer.getSpeakers();
+          this._recomputeSpeakerCounts(session.meeting, session.diarizer);
+
+          this._emitRenderer('segments', {
+            meetingId: session.meeting.id,
+            added,
+            speakers: session.meeting.speakers
+          });
+        } catch (err) {
+          this._emitStatus(`Transcription warning: ${err.message}`);
+        } finally {
+          session.activeWorkers--;
+          this._updateQueueCount(session);
+          this._pumpChunkQueue(session);
+        }
+      })();
+    }
+  }
+
+  _stopCaptureAndDrain(session, waitTimeoutMs = 0) {
+    if (session.drainPromise) {
+      return waitTimeoutMs > 0
+        ? Promise.race([session.drainPromise, new Promise(res => setTimeout(res, waitTimeoutMs))])
+        : session.drainPromise;
+    }
+
+    const drain = (async () => {
+      try {
+        clearInterval(this._tickTimer); this._tickTimer = null;
+        clearInterval(this._saveTimer); this._saveTimer = null;
+
+        const finalDuration = Math.round(this._getElapsedSec());
+        session.meeting.durationSec = finalDuration;
+        session.meeting.endedAt = Date.now();
+
+        // Stop capture helper gracefully
+        if (session.proc) {
+          const p = session.proc;
+          try { p.stdin.write('STOP\n'); } catch {}
+          await Promise.race([
+            new Promise(res => p.once('exit', res)),
+            new Promise(res => setTimeout(() => { try { p.kill(); } catch {} res(); }, 2500))
+          ]);
+        }
+        try { session.socket?.destroy(); } catch {}
+        try { session.tcpServer?.close(); } catch {}
+
+        // Flush any remaining speech tail BEFORE clearing session so _onSpeechChunk accepts it
+        session.chunker.flush();
+
+        this.floating.hide();
+        this._emitRenderer('finishing', {
+          meetingId: session.meeting.id,
+          pendingChunks: session.pendingChunks
+        });
+
+        // Wait for queued + in-flight transcriptions (bounded when quitting)
+        const drained = this._waitChunksDrained(session);
+        if (waitTimeoutMs > 0) {
+          await Promise.race([drained, new Promise(res => setTimeout(res, waitTimeoutMs))]);
+        } else {
+          await drained;
+        }
+
+        session.meeting.speakers = session.diarizer.getSpeakers();
+        this._recomputeSpeakerCounts(session.meeting, session.diarizer);
+        session.meeting.status = 'ready';
+
+        // Persist final flushed segments under per-meeting lock
+        await this._runMeetingOp(session.meeting.id, () => this.store.saveMeeting(session.meeting));
+      } catch (err) {
+        this._emitStatus('Final meeting save failed: ' + err.message);
+        throw err;
+      } finally {
+        if (this.session === session) this.session = null;
+        this.onTrayUpdate(false);
+      }
+    })();
+
+    session.drainPromise = drain;
+    return waitTimeoutMs > 0
+      ? Promise.race([drain, new Promise(res => setTimeout(res, waitTimeoutMs))])
+      : drain;
+  }
+
+  async stopForQuit(timeoutMs = 7000) {
+    if (!this.session) return;
+    const session = this.session;
+    session.stopping = true;
+    await this._stopCaptureAndDrain(session, timeoutMs).catch(() => {});
+  }
+
+  async stopMeeting() {
+    if (!this.session) return { ok: false };
+    const session = this.session;
+    if (session.stopping) {
+      if (session.drainPromise) {
+        await session.drainPromise;
+      }
+      return { ok: true, meeting: session.meeting };
+    }
+    session.stopping = true;
+
+    try {
+      await this._stopCaptureAndDrain(session, 0);
+    } catch (err) {
+      this._emitRenderer('stopped', { meeting: session.meeting, error: err.message });
+      throw err;
+    }
+    const meetingId = session.meeting.id;
+
+    const canUseGroq = this._canUseGroq();
+    let latest = await this._readFreshIfExists(meetingId);
+    if (!latest) {
+      this._emitRenderer('stopped', { meeting: null });
+      return { ok: true, meeting: null };
+    }
+
+    let postStopError = '';
+    try {
+      // Automatic AI speaker identification (only when Groq engine active)
+      if (canUseGroq && latest.segments.length >= 2) {
+        try {
+          const nameMap = await this.groq.inferSpeakerNames({
+            segments: latest.segments,
+            speakers: latest.speakers,
+            participants: latest.participants,
+            notes: latest.notes
+          });
+          const applied = [];
+          const updated = await this._applyToFreshMeeting(meetingId, fresh => {
+            const used = new Set(Object.values(fresh.speakers || {}).filter(s => s.customName).map(s => s.name.toLowerCase()));
+            for (const [spId, rawName] of Object.entries(nameMap || {})) {
+              const sp = fresh.speakers?.[spId];
+              const clean = String(rawName || '').trim();
+              if (!sp || sp.track === 'mic' || sp.customName || !clean || clean.length > 48 || /^speaker\s*\d+$/i.test(clean) || used.has(clean.toLowerCase())) continue;
+              applied.push({ speakerId: spId, oldName: sp.name, newName: clean });
+              sp.name = clean;
+              used.add(clean.toLowerCase());
+            }
+            return applied.length > 0;
+          });
+          if (!updated) {
+            this._emitRenderer('stopped', { meeting: null });
+            return { ok: true, meeting: null };
+          }
+          latest = updated;
+          if (applied.length) {
+            this._emitRenderer('speakers_updated', { meetingId, speakers: latest.speakers, applied });
+          }
+        } catch {}
+      }
+
+      // Automatic post-meeting summary (only when Groq engine active & enabled)
+      const hasContent = latest.segments.length > 0 || (latest.notes || '').trim().length > 0;
+      if (canUseGroq && hasContent && this.cfg.meetingAutoSummarize !== false) {
+        const marked = await this._applyToFreshMeeting(meetingId, fresh => {
+          fresh.status = 'summarizing';
+          return true;
+        });
+        if (!marked) {
+          this._emitRenderer('stopped', { meeting: null });
+          return { ok: true, meeting: null };
+        }
+        latest = marked;
+        this._emitRenderer('summarizing', { meetingId });
+        try {
+          const summary = await this.groq.generateSummary(latest);
+          const saved = await this._applyToFreshMeeting(meetingId, fresh => {
+            fresh.summary = summary;
+            if (!fresh.hasCustomTitle && summary.suggestedTitle) {
+              fresh.title = summary.suggestedTitle;
+            }
+            fresh.status = 'ready';
+            return true;
+          });
+          latest = saved; // null if deleted while summarizing
+        } catch (err) {
+          postStopError = 'Summary could not be generated: ' + err.message;
+          const saved = await this._applyToFreshMeeting(meetingId, fresh => {
+            fresh.status = 'ready';
+            return true;
+          }).catch(() => latest);
+          latest = saved;
+          this._emitStatus(postStopError);
+        }
+      }
+    } catch (err) {
+      postStopError = err.message;
+      this._emitStatus('Post-meeting save error: ' + err.message);
+      this._emitRenderer('stopped', { meeting: latest, error: postStopError });
+      throw err;
+    }
+
+    this._emitRenderer('stopped', { meeting: latest, error: postStopError || undefined });
+    return { ok: true, meeting: latest };
+  }
+
+  /* ---------- Meeting Operations (Post & Live) ---------- */
+
+  async _getMutableMeeting(id) {
+    if (this.session && this.session.meeting.id === id) {
+      return { meeting: this.session.meeting, isActive: true };
+    }
+    const meeting = await this.store.getMeeting(id);
+    return { meeting, isActive: false };
+  }
+
+  async _readFreshIfExists(id) {
+    if (this.session && this.session.meeting.id === id) {
+      return this.session.meeting;
+    }
+    try {
+      return await this.store.getMeeting(id);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return null;
+      throw err;
+    }
+  }
+
+  /**
+   * Serialized per-meeting read-modify-write. Re-reads latest record inside the lock,
+   * applies a delta mutator, and saves atomically. Returns null if deleted.
+   */
+  _applyToFreshMeeting(id, mutator) {
+    return this._runMeetingOp(id, async () => {
+      const fresh = await this._readFreshIfExists(id);
+      if (!fresh) return null;
+      const isActive = Boolean(this.session && this.session.meeting.id === id);
+      const changed = mutator(fresh, isActive ? this.session : null);
+      if (changed !== false) {
+        await this.store.saveMeeting(fresh);
+      }
+      return fresh;
+    });
+  }
+
+  deleteMeeting(id) {
+    return this._runMeetingOp(id, async () => {
+      if (this.session && this.session.meeting.id === id) {
+        throw new Error('Stop recording this meeting before deleting it.');
+      }
+      return this.store.deleteMeeting(id);
+    });
+  }
+
+  async updateMeetingMeta(id, patch) {
+    const meeting = await this._applyToFreshMeeting(id, fresh => {
+      if (typeof patch.title === 'string' && patch.title.trim()) {
+        fresh.title = patch.title.trim().slice(0, 120);
+        fresh.hasCustomTitle = true;
+      }
+      if (typeof patch.notes === 'string') {
+        fresh.notes = patch.notes;
+      }
+      if (Array.isArray(patch.participants)) {
+        fresh.participants = [...new Set(patch.participants.map(p => String(p || '').trim()).filter(Boolean))];
+      }
+      return true;
+    });
+    if (!meeting) throw new Error('Meeting no longer exists');
+    this._emitRenderer('meeting_updated', { meeting });
+    return meeting;
+  }
+
+  async renameSpeaker(id, speakerId, newName) {
+    const clean = String(newName || '').trim();
+    if (!clean) throw new Error('Speaker name cannot be empty');
+    const meeting = await this._applyToFreshMeeting(id, (fresh, activeSess) => {
+      if (!fresh.speakers?.[speakerId]) throw new Error('Speaker not found');
+      if (activeSess) {
+        activeSess.diarizer.renameSpeaker(speakerId, clean, true);
+        fresh.speakers = activeSess.diarizer.getSpeakers();
+        this._recomputeSpeakerCounts(fresh, activeSess.diarizer);
+      } else {
+        fresh.speakers[speakerId].name = clean;
+        fresh.speakers[speakerId].customName = true;
+      }
+      return true;
+    });
+    if (!meeting) throw new Error('Meeting no longer exists');
+    this._emitRenderer('speakers_updated', { meetingId: id, speakers: meeting.speakers });
+    return meeting;
+  }
+
+  async reassignSegmentSpeaker(id, segmentId, targetSpeakerId) {
+    const meeting = await this._applyToFreshMeeting(id, (fresh, activeSess) => {
+      const seg = (fresh.segments || []).find(s => s.id === segmentId);
+      if (!seg) throw new Error('Segment not found');
+      if (!fresh.speakers?.[targetSpeakerId]) throw new Error('Target speaker not found');
+      if (seg.speakerId === targetSpeakerId) return false;
+      seg.speakerId = targetSpeakerId;
+      this._recomputeSpeakerCounts(fresh, activeSess ? activeSess.diarizer : null);
+      return true;
+    });
+    if (!meeting) throw new Error('Meeting no longer exists');
+    this._emitRenderer('meeting_updated', { meeting });
+    return meeting;
+  }
+
+  async mergeSpeakers(id, sourceId, targetId) {
+    if (sourceId === targetId || sourceId === 'me') throw new Error('Cannot merge those speakers');
+    const meeting = await this._applyToFreshMeeting(id, (fresh, activeSess) => {
+      if (!fresh.speakers?.[sourceId] || !fresh.speakers?.[targetId]) throw new Error('Speaker not found');
+      for (const seg of fresh.segments || []) {
+        if (seg.speakerId === sourceId) seg.speakerId = targetId;
+      }
+      if (activeSess) {
+        activeSess.diarizer.mergeSpeakers(sourceId, targetId);
+        fresh.speakers = activeSess.diarizer.getSpeakers();
+      } else {
+        delete fresh.speakers[sourceId];
+      }
+      this._recomputeSpeakerCounts(fresh, activeSess ? activeSess.diarizer : null);
+      return true;
+    });
+    if (!meeting) throw new Error('Meeting no longer exists');
+    this._emitRenderer('meeting_updated', { meeting });
+    return meeting;
+  }
+
+  async identifySpeakers(id) {
+    const snap = await this._readFreshIfExists(id);
+    if (!snap) throw new Error('Meeting not found');
+    const nameMap = await this.groq.inferSpeakerNames({
+      segments: snap.segments,
+      speakers: snap.speakers,
+      participants: snap.participants,
+      notes: snap.notes
+    });
+    let applied = [];
+    const meeting = await this._applyToFreshMeeting(id, (fresh, activeSess) => {
+      if (activeSess) {
+        applied = activeSess.diarizer.applyAiNames(nameMap);
+        fresh.speakers = activeSess.diarizer.getSpeakers();
+        this._recomputeSpeakerCounts(fresh, activeSess.diarizer);
+      } else {
+        const used = new Set(Object.values(fresh.speakers || {}).filter(s => s.customName).map(s => s.name.toLowerCase()));
+        for (const [spId, rawName] of Object.entries(nameMap || {})) {
+          const sp = fresh.speakers?.[spId];
+          const clean = String(rawName || '').trim();
+          if (!sp || sp.track === 'mic' || sp.customName || !clean || clean.length > 48 || /^speaker\s*\d+$/i.test(clean) || used.has(clean.toLowerCase())) continue;
+          applied.push({ speakerId: spId, oldName: sp.name, newName: clean });
+          sp.name = clean;
+          used.add(clean.toLowerCase());
+        }
+      }
+      return applied.length > 0;
+    });
+    if (meeting && applied.length) {
+      this._emitRenderer('speakers_updated', { meetingId: id, speakers: meeting.speakers, applied });
+    }
+    return { meeting, applied };
+  }
+
+  async generateSummary(id) {
+    const snap = await this._readFreshIfExists(id);
+    if (!snap) throw new Error('Meeting not found');
+    const wasRecording = Boolean(this.session && this.session.meeting.id === id);
+    await this._applyToFreshMeeting(id, fresh => { fresh.status = 'summarizing'; return true; });
+    this._emitRenderer('summarizing', { meetingId: id });
+    try {
+      const summary = await this.groq.generateSummary(snap);
+      const meeting = await this._applyToFreshMeeting(id, (fresh, activeSess) => {
+        fresh.summary = summary;
+        if (!fresh.hasCustomTitle && summary.suggestedTitle) {
+          fresh.title = summary.suggestedTitle;
+        }
+        fresh.status = activeSess ? 'recording' : 'ready';
+        return true;
+      });
+      if (meeting) this._emitRenderer('meeting_updated', { meeting });
+      return meeting;
+    } catch (err) {
+      const meeting = await this._applyToFreshMeeting(id, (fresh, activeSess) => {
+        fresh.status = (activeSess || wasRecording && this.session?.meeting?.id === id) ? 'recording' : 'ready';
+        return true;
+      }).catch(() => null);
+      if (meeting) this._emitRenderer('meeting_updated', { meeting });
+      throw err;
+    }
+  }
+
+  async toggleActionItem(id, index, done) {
+    const meeting = await this._applyToFreshMeeting(id, fresh => {
+      if (!fresh.summary?.actionItems?.[index]) return false;
+      fresh.summary.actionItems[index].done = Boolean(done);
+      return true;
+    });
+    if (!meeting) throw new Error('Meeting no longer exists');
+    return meeting;
+  }
+
+  async askMeeting(id, question) {
+    const q = String(question || '').trim();
+    if (!q) throw new Error('Ask a question first.');
+    const snap = await this._readFreshIfExists(id);
+    if (!snap) throw new Error('Meeting not found');
+    const res = await this.groq.askMeeting({
+      question: q,
+      title: snap.title,
+      notes: snap.notes,
+      summary: snap.summary,
+      segments: snap.segments,
+      speakers: snap.speakers,
+      history: snap.qa || []
+    });
+    const entry = {
+      id: `qa_${Date.now().toString(36)}`,
+      q,
+      a: res.answer,
+      model: res.model,
+      ts: Date.now()
+    };
+    const meeting = await this._applyToFreshMeeting(id, fresh => {
+      fresh.qa = [...(fresh.qa || []), entry];
+      return true;
+    });
+    return { entry, meeting };
+  }
+
+  async exportMarkdownText(id, mode = 'full') {
+    const { meeting } = await this._getMutableMeeting(id);
+    if (mode === 'summary') return exportSummaryMarkdown(meeting);
+    if (mode === 'transcript') return exportTranscriptMarkdown(meeting);
+    return exportFullMarkdown(meeting);
+  }
+
+  async exportMarkdownFile(id) {
+    const { meeting } = await this._getMutableMeeting(id);
+    const md = exportFullMarkdown(meeting);
+    const safeName = (meeting.title || meeting.id)
+      .replace(/[<>:"/\\|?*]+/g, '-')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80) || meeting.id;
+    const win = this.getMainWindow();
+    const res = await dialog.showSaveDialog(win || undefined, {
+      title: 'Export Meeting Markdown',
+      defaultPath: path.join(os.homedir(), 'Documents', `${safeName}.md`),
+      filters: [{ name: 'Markdown', extensions: ['md'] }]
+    });
+    if (res.canceled || !res.filePath) return { canceled: true };
+    await fs.promises.writeFile(res.filePath, md, 'utf8');
+    return { canceled: false, filePath: res.filePath };
+  }
+
+  async listAudioDevices() {
+    if (process.platform !== 'win32') return { mics: [], renders: [] };
+    const scriptPath = this._ensureHelperScript('capture.ps1');
+    return new Promise(resolve => {
+      cp.execFile(
+        'powershell',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, '-ListDevices'],
+        { timeout: 15000, windowsHide: true },
+        (err, stdout) => {
+          if (err) return resolve({ mics: [], renders: [], error: err.message });
+          const line = String(stdout || '').trim().split(/\r?\n/).find(l => l.startsWith('{'));
+          if (!line) return resolve({ mics: [], renders: [] });
+          try {
+            const parsed = JSON.parse(line);
+            resolve({ mics: parsed.mics || [], renders: parsed.renders || [] });
+          } catch {
+            resolve({ mics: [], renders: [] });
+          }
+        }
+      );
+    });
+  }
+
+  syncConfig(cfg, dict) {
+    if (cfg && typeof cfg === 'object') {
+      this.cfg = { ...this.cfg, ...cfg };
+    }
+    if (Array.isArray(dict)) {
+      this.dict = dict;
+    }
+    this.floating.setOptions({
+      enabled: this.cfg.meetingFloat !== false,
+      hideFromShare: this.cfg.meetingHideFromShare !== false
+    });
+    if (this.session) {
+      this.session.chunker.setBleedSuppression(this.cfg.meetingBleedSuppress !== false);
+      if (this.cfg.meetingMeName && !this.session.meeting.speakers.me.customName) {
+        this.session.diarizer.renameSpeaker('me', this.cfg.meetingMeName, false);
+        this.session.meeting.speakers = this.session.diarizer.getSpeakers();
+      }
+    }
+    this._syncDetector();
+    return true;
+  }
+
+  /* ---------- IPC Registration ---------- */
+
+  _registerIpc() {
+    if (this._ipcRegistered) return;
+    this._ipcRegistered = true;
+
+    ipcMain.handle('meetings.getState', () => this.getActiveState());
+    ipcMain.handle('meetings.syncConfig', (_, cfg, dict) => this.syncConfig(cfg, dict));
+    ipcMain.handle('meetings.listDevices', () => this.listAudioDevices());
+    ipcMain.handle('meetings.start', (_, opts) => this.startMeeting(opts || {}));
+    ipcMain.handle('meetings.pause', () => this.pauseMeeting());
+    ipcMain.handle('meetings.resume', () => this.resumeMeeting());
+    ipcMain.handle('meetings.stop', () => this.stopMeeting());
+    ipcMain.handle('meetings.dismissPrompt', (_, key) => {
+      this._handleFloatAction('dismiss_prompt', { sessionKey: key });
+      return true;
+    });
+    ipcMain.handle('meetings.keepRecording', () => {
+      this._handleFloatAction('keep_recording');
+      return true;
+    });
+    ipcMain.handle('meetings.list', (_, q) => this.store.listMeetings(q || ''));
+    ipcMain.handle('meetings.get', (_, id) => this._getMutableMeeting(id).then(r => r.meeting));
+    ipcMain.handle('meetings.delete', (_, id) => this.deleteMeeting(id));
+    ipcMain.handle('meetings.updateMeta', (_, id, patch) => this.updateMeetingMeta(id, patch));
+    ipcMain.handle('meetings.renameSpeaker', (_, id, spId, name) => this.renameSpeaker(id, spId, name));
+    ipcMain.handle('meetings.reassignSegment', (_, id, segId, targetSpId) => this.reassignSegmentSpeaker(id, segId, targetSpId));
+    ipcMain.handle('meetings.mergeSpeakers', (_, id, srcId, dstId) => this.mergeSpeakers(id, srcId, dstId));
+    ipcMain.handle('meetings.identifySpeakers', (_, id) => this.identifySpeakers(id));
+    ipcMain.handle('meetings.summarize', (_, id) => this.generateSummary(id));
+    ipcMain.handle('meetings.toggleAction', (_, id, idx, done) => this.toggleActionItem(id, idx, done));
+    ipcMain.handle('meetings.ask', (_, id, q) => this.askMeeting(id, q));
+    ipcMain.handle('meetings.exportText', (_, id, mode) => this.exportMarkdownText(id, mode));
+    ipcMain.handle('meetings.exportFile', (_, id) => this.exportMarkdownFile(id));
+  }
+
+  cleanup() {
+    clearInterval(this._tickTimer);
+    clearInterval(this._saveTimer);
+    this._stopDetector();
+    if (this.session) {
+      try { this.session.proc?.kill(); } catch {}
+      try { this.session.socket?.destroy(); } catch {}
+      try { this.session.tcpServer?.close(); } catch {}
+      // Best-effort synchronous save of in-progress meeting + index on app quit
+      try {
+        const { summarizeForIndex } = require('./store');
+        this.session.meeting.status = 'ready';
+        this.session.meeting.endedAt = Date.now();
+        this.session.meeting.durationSec = Math.round(this._getElapsedSec());
+        fs.mkdirSync(this.store.baseDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(this.store.baseDir, `${this.session.meeting.id}.json`),
+          JSON.stringify(this.session.meeting, null, 2),
+          'utf8'
+        );
+        let idx = [];
+        try { idx = JSON.parse(fs.readFileSync(this.store.indexPath, 'utf8')); } catch {}
+        if (!Array.isArray(idx)) idx = [];
+        const entry = summarizeForIndex(this.session.meeting);
+        const pos = idx.findIndex(x => x.id === entry.id);
+        if (pos >= 0) idx[pos] = entry;
+        else idx.unshift(entry);
+        fs.writeFileSync(this.store.indexPath, JSON.stringify(idx, null, 2), 'utf8');
+      } catch {}
+      this.session = null;
+    }
+    this.floating.destroy();
+  }
+}
+
+module.exports = { MeetingCoordinator };

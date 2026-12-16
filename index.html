@@ -7,6 +7,7 @@
 <script type="application/json" id="claude-artifacts-manifest">{"permissions": ["full-access"]}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="meetings/meetings.css">
 <style>
 /* VOICE: calm, exact desktop utility — a tool that disappears into your workflow.
    IDEA: a studio talkback console: one big push-to-talk key, a level meter, a log tape.
@@ -52,6 +53,7 @@ main{padding:clamp(20px,3vw,40px);max-width:1040px;width:100%}
   <div class="brand"><i></i>Voxa</div>
   <nav class="nav" id="nav">
     <button data-v="home" aria-current="true">Home</button>
+    <button data-v="meetings" id="navMeetings">Meetings<span class="mtg-nav-dot" id="mtgNavDot"></span></button>
     <button data-v="features">Features</button>
     <button data-v="history">History</button>
     <button data-v="style">Style</button>
@@ -120,6 +122,143 @@ main{padding:clamp(20px,3vw,40px);max-width:1040px;width:100%}
   <div id="recent"></div>
 </section>
 
+<section class="view" id="v-meetings">
+  <div class="mtg-shell">
+    <div class="mtg-topbar">
+      <div class="mtg-topbar-left">
+        <h1>Meetings</h1>
+        <span class="mtg-status-msg" id="mtgStatusMsg"></span>
+      </div>
+      <div class="mtg-topbar-right">
+        <button type="button" class="mtg-btn primary" id="mtgStartBtn">● Start Meeting</button>
+        <button type="button" class="mtg-btn" id="mtgPauseBtn" style="display:none">⏸ Pause</button>
+        <button type="button" class="mtg-btn danger" id="mtgStopBtn" style="display:none">■ Stop &amp; Summarize</button>
+      </div>
+    </div>
+
+    <div class="mtg-detect-banner" id="mtgDetectBanner">
+      <p id="mtgDetectTxt"></p>
+      <button type="button" class="mtg-btn primary sm" id="mtgDetectRec">● Record</button>
+      <button type="button" class="mtg-btn sm" id="mtgDetectDis">Dismiss</button>
+    </div>
+
+    <div class="mtg-live-bar" id="mtgLiveBar">
+      <span class="mtg-live-dot"></span>
+      <span class="mtg-live-timer" id="mtgLiveTimer">00:00</span>
+      <div class="mtg-meters">
+        <div class="mtg-meter"><span>Mic (Me)</span><div class="mtg-meter-track"><div class="mtg-meter-fill mic" id="mtgMicFill"></div></div></div>
+        <div class="mtg-meter"><span>System</span><div class="mtg-meter-track"><div class="mtg-meter-fill sys" id="mtgSysFill"></div></div></div>
+      </div>
+      <span class="mtg-queue-badge" id="mtgQueueBadge">Listening (Mic + System)</span>
+    </div>
+
+    <div class="mtg-grid">
+      <div class="mtg-list-col">
+        <input class="mtg-search" id="mtgSearch" placeholder="Search meetings, notes, transcript…">
+        <div class="mtg-list" id="mtgList"></div>
+      </div>
+
+      <div class="mtg-detail">
+        <div class="mtg-empty-hero" id="mtgEmptyHero">
+          <h2>Meeting Recorder &amp; Notetaker</h2>
+          <p>Capture your microphone and system audio simultaneously across Teams, Zoom, Meet, Discord, Slack, Webex, or any browser call — at $0 using your own Groq key.</p>
+          <div class="mtg-hero-pills">
+            <span>Dual-channel WASAPI capture</span>
+            <span>Unlimited duration</span>
+            <span>Speaker identification</span>
+            <span>Live notes + AI summary</span>
+            <span>Ask this meeting</span>
+          </div>
+          <button type="button" class="mtg-btn primary" id="mtgHeroStartBtn">● Start Recording a Meeting</button>
+        </div>
+
+        <div id="mtgDetail" style="display:none;flex-direction:column;gap:12px">
+          <div class="mtg-header-card">
+            <div class="mtg-header-top">
+              <input class="mtg-title-inp" id="mtgTitleInp" aria-label="Meeting title">
+              <div class="mtg-header-acts">
+                <button type="button" class="mtg-btn sm" id="mtgCopySumBtn">Copy Summary</button>
+                <button type="button" class="mtg-btn sm" id="mtgCopyMdBtn">Copy MD</button>
+                <button type="button" class="mtg-btn sm" id="mtgExportBtn">Export .md</button>
+              </div>
+            </div>
+            <div class="mtg-header-meta" id="mtgMetaLine"></div>
+            <div class="mtg-participants">
+              <span class="mute small" style="font-size:12px">Participants:</span>
+              <div id="mtgPartList" style="display:contents"></div>
+              <input class="mtg-part-inp" id="mtgPartAdd" placeholder="+ Add name (Enter)">
+            </div>
+          </div>
+
+          <div class="mtg-split">
+            <div class="mtg-pane">
+              <div class="mtg-pane-head">
+                <div class="mtg-subtabs">
+                  <button type="button" class="mtg-subtab on" data-mtab="notes">Notes</button>
+                  <button type="button" class="mtg-subtab" data-mtab="summary">Summary</button>
+                  <button type="button" class="mtg-subtab" data-mtab="ask">Ask Meeting</button>
+                </div>
+                <button type="button" class="mtg-btn sm" id="mtgGenSumBtn">Generate Summary</button>
+              </div>
+
+              <div class="mtg-pane-body" id="mtgTabNotes">
+                <textarea class="mtg-notes-area" id="mtgNotesArea" placeholder="Type live notes here during your meeting…&#10;&#10;Your notes stay local and are blended into the post-meeting AI summary."></textarea>
+                <div class="mtg-notes-foot">
+                  <span>Auto-saved locally under ~/.voxa/meetings/</span>
+                  <span id="mtgNotesSaved">Saved</span>
+                </div>
+              </div>
+
+              <div class="mtg-pane-body" id="mtgTabSummary" style="display:none">
+                <div id="mtgSummaryBody" style="display:grid;gap:14px"></div>
+              </div>
+
+              <div class="mtg-pane-body" id="mtgTabAsk" style="display:none">
+                <div class="mtg-qa-chips" id="mtgQaChips">
+                  <button type="button" class="mtg-qa-chip" data-ask-q="What are my action items from this meeting?">My action items</button>
+                  <button type="button" class="mtg-qa-chip" data-ask-q="What key decisions were made?">Key decisions</button>
+                  <button type="button" class="mtg-qa-chip" data-ask-q="Were there any open questions, blockers, or disagreements?">Open questions &amp; risks</button>
+                  <button type="button" class="mtg-qa-chip" data-ask-q="Give me a 3-bullet executive recap.">3-bullet recap</button>
+                </div>
+                <div class="mtg-qa-list" id="mtgQaList"></div>
+                <form class="mtg-qa-form" id="mtgAskForm">
+                  <input id="mtgAskInp" placeholder="Ask anything about this meeting…" autocomplete="off">
+                  <button type="submit" class="mtg-btn primary sm" id="mtgAskBtn">Ask</button>
+                </form>
+              </div>
+            </div>
+
+            <div class="mtg-pane">
+              <div class="mtg-pane-head">
+                <div style="display:flex;align-items:center;gap:8px">
+                  <strong style="font-size:14px">Live Transcript</strong>
+                  <span class="mute small" id="mtgSegCount" style="font-size:12px"></span>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px">
+                  <button type="button" class="mtg-btn sm" id="mtgIdSpeakersBtn" title="Identify speaker names from spoken introductions and participant list">✨ Identify Speakers</button>
+                  <input class="mtg-tr-filter" id="mtgTrFilter" placeholder="Filter lines…">
+                </div>
+              </div>
+
+              <div class="mtg-speaker-bar" id="mtgSpeakerBar"></div>
+
+              <div class="mtg-rename-bar" id="mtgRenameBar">
+                <input id="mtgRenameInp" placeholder="Speaker name">
+                <button type="button" class="mtg-btn primary sm" id="mtgRenameSave">Rename</button>
+                <select id="mtgMergeSel"></select>
+                <button type="button" class="mtg-btn sm" id="mtgMergeBtn">Merge</button>
+                <button type="button" class="mtg-btn sm" id="mtgRenameCancel">Cancel</button>
+              </div>
+
+              <div class="mtg-pane-body" id="mtgTranscriptFeed"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
 <style>
 .entry{border-bottom:1px solid var(--line);padding:14px 0;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 14px}
 .entry p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -154,6 +293,7 @@ main{padding:clamp(20px,3vw,40px);max-width:1040px;width:100%}
     <div class="fc"><h3><b>11</b>Any language</h3><p>Choose a language or set Auto-detect, and Voxa follows what you speak.</p><div class="try">Settings, Language.</div></div>
     <div class="fc"><h3><b>12</b>Pick your mic</h3><p>Choose which microphone Voxa listens to, like a headset or a desk mic.</p><div class="try">Settings, Microphone.</div></div>
     <div class="fc"><h3><b>13</b>Usage bar</h3><p>See how much of your free Groq audio limit you used this hour and today, and when it frees up.</p><div class="try">On the Home screen.</div></div>
+    <div class="fc"><h3><b>14</b>Meeting Notetaker</h3><p>Record both your microphone and system audio across Teams, Zoom, Meet, Discord, Slack, or Webex with live speaker-attributed transcription, side-by-side notes, structured AI summaries, and Ask this meeting Q&amp;A.</p><div class="try">Open the Meetings tab or accept the auto-detect prompt when a call starts.</div></div>
   </div>
 </section>
 
@@ -230,6 +370,21 @@ code{font-size:13px;background:var(--plane);padding:2px 6px;border-radius:6px;ov
       <label class="tog"><input type="checkbox" id="aiClean">AI clean-up with Claude</label>
       <label class="tog"><input type="checkbox" id="notify">Notify when text is pasted</label>
     </div>
+    <h2>Meeting Notetaker</h2>
+    <label class="f">Auto-detect meetings<small>Detects active calls in Teams, Zoom, Google Meet, Discord, Slack, and Webex.</small><select id="mtgDetect">
+      <option value="prompt">Prompt before recording (Recommended)</option>
+      <option value="auto">Auto-start recording</option>
+      <option value="manual">Manual only</option>
+    </select></label>
+    <label class="f">Your name in transcripts<small>Label used for your microphone track.</small><input id="mtgMeName" placeholder="Me"></label>
+    <label class="f">System audio loopback<small>Speaker/headset output captured for remote callers. Auto captures both Multimedia and Communications defaults.</small><select id="mtgRenderSel"><option value="">System default (Auto Multimedia + Comm)</option></select></label>
+    <div>
+      <label class="tog"><input type="checkbox" id="mtgFloat">Show floating meeting indicator while recording</label>
+      <label class="tog"><input type="checkbox" id="mtgHideShare">Hide floating indicator from screen shares</label>
+      <label class="tog"><input type="checkbox" id="mtgBleed">Suppress speaker echo / bleed into microphone</label>
+      <label class="tog"><input type="checkbox" id="mtgAutoSum">Auto-summarize with Groq when a meeting ends</label>
+    </div>
+    <div class="btnrow"><button type="button" id="mtgDevRef">Refresh system audio devices</button></div>
     <h2>Usage</h2>
     <div class="usage" id="usageSet" style="grid-column:1/-1;margin:0">
       <div class="ur"><span>Last hour</span><div class="bar"><i id="shBar"></i></div><em id="shTxt"></em></div>
@@ -314,11 +469,11 @@ $('#snipAdd').onsubmit=e=>{e.preventDefault();st.snips.unshift({trigger:$('#sTri
 function bindSettings(){const c=st.cfg;
  for(const k of ['engine','groqKey','localCmd','lang','wake'])$('#'+k).value=c[k];
  $('#customTxt').value=c.custom;$('#autoPaste').checked=c.autoPaste;$('#aiClean').checked=c.aiClean;$('#notify').checked=c.notify;$('#hands').checked=c.hands!==false;$('#wakeEx').textContent=c.wake;
- for(const k of ['engine','groqKey','localCmd','lang','wake'])$('#'+k).onchange=()=>{c[k]=$('#'+k).value.trim();save();$('#wakeEx').textContent=c.wake;status()};
+ for(const k of ['engine','groqKey','localCmd','lang','wake'])$('#'+k).onchange=()=>{c[k]=$('#'+k).value.trim();save();$('#wakeEx').textContent=c.wake;status();window.__voxaOnConfigChanged?.()};
  
  $('#customTxt').onchange=()=>{c.custom=$('#customTxt').value;save()};
  for(const k of ['autoPaste','aiClean','notify'])$('#'+k).onchange=()=>{c[k]=$('#'+k).checked;save()};$('#hands').onchange=()=>{c.hands=$('#hands').checked;save();startWatcher()}
- $('#micSel').onchange=()=>{c.mic=$('#micSel').value;save();startWatcher()};$('#micRef').onclick=()=>startWatcher();renderMics()}
+ $('#micSel').onchange=()=>{c.mic=$('#micSel').value;save();startWatcher();window.__voxaOnConfigChanged?.()};$('#micRef').onclick=()=>startWatcher();renderMics()}
 
 /* ---------- status / banner ---------- */
 function status(){const c=st.cfg;let ok=false,lbl='';
@@ -721,13 +876,14 @@ async function perms(){if(!D?.permissions){$('#perms').innerHTML='<span>Desktop 
  $('#perms').innerHTML=['full-access'].map(k=>`<span>${esc(k.replace('-',' '))}: ${esc(p[k]||'?')}</span>`).join('')}
 async function grant(){try{await D.permissions.request(['full-access'])}catch(e){toast('Permission request failed: '+e.message)}await boot2()}
 async function boot2(){try{plat=await D.os.platform()}catch{}await perms();
- if(!full&&D?.permissions){try{await D.permissions.request(['full-access']);await perms()}catch(e){log('permission prompt: '+e.message)}}if(full){try{home=(await D.os.homedir()).replace(/\\/g,'/');dir=home+'/.voxa';await D.fs.mkdir(dir,{recursive:true});$('#dirLbl').textContent='Data folder: '+dir;await load();bindSettings();renderChips();renderRows();renderRecent()}catch(e){console.error(e)}}
+ if(!full&&D?.permissions){try{await D.permissions.request(['full-access']);await perms()}catch(e){log('permission prompt: '+e.message)}}if(full){try{home=(await D.os.homedir()).replace(/\\/g,'/');dir=home+'/.voxa';await D.fs.mkdir(dir,{recursive:true});$('#dirLbl').textContent='Data folder: '+dir;await load();bindSettings();renderChips();renderRows();renderRecent();window.__voxaOnConfigLoaded?.()}catch(e){console.error(e)}}
  await startWatcher();startOverlay();showKey();setTray();status()}
 $('#permBtn').onclick=()=>D?.permissions?grant():toast('Install the desktop app first.');
 $('#manageBtn').onclick=()=>D?.permissions?D.permissions.manage().then(boot2).catch(e=>toast(e.message)):toast('Install the desktop app first.');
 $('#openDir').onclick=()=>full?D.shell.openPath(dir).catch(e=>toast(e.message)):toast('Needs desktop access.');
 $('#testPaste').onclick=()=>{if(!full)return toast('Needs desktop access.');toast('Click into another app — pasting in 3 seconds…');setTimeout(()=>paste('Hello from Voxa 👋'),3000)};
 
+window.__voxaBridge={getState:()=>st,save,recordUsage:(secs,t)=>{if(st.cfg.engine==='groq'&&secs>0){(st.use=st.use||[]).push({t:t||Date.now(),secs});st.use.sort((a,b)=>a.t-b.t);save();renderUsage()}}};
 (async()=>{await load();bindSettings();showKey();renderChips();renderRows();renderRecent();draw();status();
  const cl=window.claude;if(!cl?.use)return;
  const [d,s,dc]=await Promise.all([cl.use('desktop').catch(()=>null),cl.use('sample').catch(()=>null),cl.use('dictation').catch(()=>null)]);
@@ -740,5 +896,6 @@ $('#testPaste').onclick=()=>{if(!full)return toast('Needs desktop access.');toas
  status()})();
 }
 </script>
+<script src="meetings/meetings-ui.js"></script>
 </body>
 </html>

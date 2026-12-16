@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Voxa Meeting</title>
+<style>
+  * { box-sizing: border-box; user-select: none; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+    font: 13px/1.2 "Segoe UI", "Space Grotesk", system-ui, sans-serif;
+    color: #f7f2f5;
+  }
+  .wrap {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px;
+  }
+  .pill {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: rgba(16, 12, 16, 0.94);
+    border: 1px solid rgba(255, 46, 147, 0.35);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+    border-radius: 999px;
+    padding: 7px 12px;
+    max-width: 100%;
+    -webkit-app-region: drag;
+  }
+  .pill.prompt {
+    border-color: rgba(255, 46, 147, 0.65);
+  }
+  .pill.paused {
+    border-color: rgba(251, 191, 36, 0.55);
+  }
+  .pill button, .pill .no-drag {
+    -webkit-app-region: no-drag;
+  }
+  .dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #ff2e93;
+    flex: 0 0 auto;
+    box-shadow: 0 0 8px #ff2e93;
+    animation: blink 1.4s infinite;
+  }
+  .pill.paused .dot {
+    background: #fbbf24;
+    box-shadow: 0 0 6px #fbbf24;
+    animation: none;
+  }
+  .pill.prompt .dot {
+    background: #58c4ff;
+    box-shadow: 0 0 8px #58c4ff;
+    animation: none;
+  }
+  @keyframes blink { 50% { opacity: 0.35; } }
+  .timer {
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    font-size: 13px;
+    letter-spacing: 0.3px;
+    min-width: 44px;
+  }
+  .label {
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 175px;
+    color: #f7f2f5;
+  }
+  .meters {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    height: 20px;
+    padding: 0 2px;
+  }
+  .bar {
+    width: 3px;
+    border-radius: 2px;
+    min-height: 4px;
+    height: 4px;
+    transition: height 60ms linear;
+  }
+  .bar.mic { background: #ff2e93; }
+  .bar.sys { background: #58c4ff; }
+  .shield {
+    width: 14px;
+    height: 14px;
+    color: #a899a2;
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+  }
+  .shield svg { width: 14px; height: 14px; }
+  .btns {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  button {
+    cursor: pointer;
+    border: 1px solid #3c2a3a;
+    background: #1f1720;
+    color: #f7f2f5;
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+  button:hover { background: #2c1f2e; }
+  button.primary {
+    background: #ff2e93;
+    border-color: #ff2e93;
+    color: #fff;
+  }
+  button.primary:hover { background: #e62381; }
+  button.danger {
+    background: #3b1322;
+    border-color: #ff4d8d;
+    color: #ff9ec2;
+  }
+  button.danger:hover { background: #571830; color: #fff; }
+  button.icon {
+    padding: 4px 8px;
+    min-width: 28px;
+    text-align: center;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="pill" id="pill"></div>
+</div>
+<script>
+const pill = document.getElementById('pill');
+let lastMode = '';
+let lastKey = '';
+
+function fmtTime(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  const p = n => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${p(m)}:${p(r)}` : `${p(m)}:${p(r)}`;
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+const SHIELD_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>';
+
+function render(state) {
+  const mode = state.mode || 'hidden';
+  pill.className = 'pill' + (mode === 'prompt' ? ' prompt' : mode === 'paused' ? ' paused' : '');
+
+  if (mode === 'prompt') {
+    const key = `prompt:${state.app}:${state.sessionKey}`;
+    if (key !== lastKey) {
+      lastKey = key;
+      lastMode = mode;
+      pill.innerHTML = `
+        <span class="dot"></span>
+        <span class="label" title="${esc(state.title || state.app)}">${esc(state.app || 'Meeting')} detected</span>
+        <div class="btns">
+          <button class="primary" id="btnRec">● Record</button>
+          <button id="btnDis">Dismiss</button>
+        </div>`;
+      document.getElementById('btnRec').onclick = () => window.voxaFloat.action('accept_prompt', {
+        app: state.app, title: state.title, sessionKey: state.sessionKey
+      });
+      document.getElementById('btnDis').onclick = () => window.voxaFloat.action('dismiss_prompt', {
+        sessionKey: state.sessionKey
+      });
+    }
+    return;
+  }
+
+  if (mode === 'call_ended') {
+    const key = 'call_ended:' + state.meetingId;
+    if (key !== lastKey) {
+      lastKey = key;
+      lastMode = mode;
+      pill.innerHTML = `
+        <span class="dot"></span>
+        <span class="label">Call ended — stop &amp; summarize?</span>
+        <div class="btns">
+          <button class="primary" id="btnStopEnd">■ Stop</button>
+          <button id="btnKeep">Keep going</button>
+        </div>`;
+      document.getElementById('btnStopEnd').onclick = () => window.voxaFloat.action('stop');
+      document.getElementById('btnKeep').onclick = () => window.voxaFloat.action('keep_recording');
+    }
+    return;
+  }
+
+  if (mode === 'recording' || mode === 'paused') {
+    const key = `${mode}:${state.hiddenFromShare ? 1 : 0}`;
+    if (key !== lastKey) {
+      lastKey = key;
+      lastMode = mode;
+      const pauseLabel = mode === 'paused' ? '▶' : '⏸';
+      const pauseTitle = mode === 'paused' ? 'Resume recording' : 'Pause recording';
+      const shield = state.hiddenFromShare ? `<span class="shield" title="Hidden from screen share">${SHIELD_SVG}</span>` : '';
+      pill.innerHTML = `
+        <span class="dot"></span>
+        <span class="timer" id="tEl">${fmtTime(state.elapsedSec)}</span>
+        <div class="meters" title="Pink: Mic (Me) · Blue: System audio">
+          <span class="bar mic" id="m1"></span>
+          <span class="bar mic" id="m2"></span>
+          <span class="bar sys" id="s1"></span>
+          <span class="bar sys" id="s2"></span>
+        </div>
+        ${shield}
+        <div class="btns">
+          <button class="icon" id="btnPause" title="${pauseTitle}">${pauseLabel}</button>
+          <button id="btnNotes" title="Open meeting notes">Notes</button>
+          <button class="danger" id="btnStop" title="Stop and summarize">■ Stop</button>
+        </div>`;
+      document.getElementById('btnPause').onclick = () => window.voxaFloat.action(mode === 'paused' ? 'resume' : 'pause');
+      document.getElementById('btnNotes').onclick = () => window.voxaFloat.action('open_notes');
+      document.getElementById('btnStop').onclick = () => window.voxaFloat.action('stop');
+    }
+    const tEl = document.getElementById('tEl');
+    if (tEl) tEl.textContent = fmtTime(state.elapsedSec);
+    const micH = Math.max(4, Math.min(20, Math.round(4 + (state.micLevel || 0) * 16)));
+    const sysH = Math.max(4, Math.min(20, Math.round(4 + (state.sysLevel || 0) * 16)));
+    const m1 = document.getElementById('m1'), m2 = document.getElementById('m2');
+    const s1 = document.getElementById('s1'), s2 = document.getElementById('s2');
+    if (m1) m1.style.height = micH + 'px';
+    if (m2) m2.style.height = Math.max(4, Math.round(micH * 0.72)) + 'px';
+    if (s1) s1.style.height = sysH + 'px';
+    if (s2) s2.style.height = Math.max(4, Math.round(sysH * 0.72)) + 'px';
+  }
+}
+
+window.voxaFloat.onState(render);
+</script>
+</body>
+</html>

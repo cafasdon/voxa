@@ -1,0 +1,746 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const {
+  SAMPLE_RATE,
+  pcm16ToWav,
+  computeRms,
+  detectBleed,
+  extractVoiceFingerprint,
+  cosineSimilarity
+} = require('../meetings/audio-dsp');
+const { DualTrackChunker, FRAME_SAMPLES } = require('../meetings/chunker');
+const { MeetingDiarizer } = require('../meetings/diarizer');
+const { classifySnapshot, MeetingDetectionTracker } = require('../meetings/detector-classifier');
+const {
+  MeetingStore,
+  createMeetingId,
+  exportFullMarkdown,
+  exportSummaryMarkdown
+} = require('../meetings/store');
+const {
+  GroqMeetingClient,
+  isLikelyHallucination,
+  extractJsonObject,
+  retrieveRelevantExcerpts
+} = require('../meetings/groq-client');
+
+/**
+ * Synthesize a realistic voiced harmonic speech-like signal with given fundamental F0,
+ * formant resonances, amplitude, and duration so DSP, VAD, and voiceprint clustering
+ * can be verified deterministically.
+ */
+function synthVoice(durationSec, { f0 = 120, formants = [500, 1500, 2500], amp = 0.28, phase = 0 } = {}) {
+  const n = Math.floor(durationSec * SAMPLE_RATE);
+  const out = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / SAMPLE_RATE;
+    // Gentle syllable modulation at 4 Hz
+    const env = 0.65 + 0.35 * Math.sin(2 * Math.PI * 4 * t + phase);
+    let val = 0;
+    // Glottal harmonic series shaped by Gaussian formant envelopes
+    for (let h = 1; h <= 24; h++) {
+      const freq = f0 * h;
+      if (freq > 6800) break;
+      let gain = 0.08 / Math.sqrt(h);
+      for (const fm of formants) {
+        const bw = fm * 0.16;
+        const diff = (freq - fm) / bw;
+        gain += Math.exp(-0.5 * diff * diff) * 0.65;
+      }
+      val += gain * Math.sin(2 * Math.PI * freq * t + h * 0.37 + phase);
+    }
+    const s = Math.max(-1, Math.min(1, val * env * amp * 0.38));
+    out[i] = Math.round(s * 32767);
+  }
+  return out;
+}
+
+/* ---------- 1. audio-dsp tests ---------- */
+
+test('pcm16ToWav writes valid 16 kHz mono RIFF WAVE header and payload', () => {
+  const pcm = new Int16Array([0, 1234, -5678, 32767, -32768]);
+  const wav = pcm16ToWav(pcm, 16000);
+  assert.equal(wav.length, 44 + pcm.length * 2);
+  assert.equal(wav.subarray(0, 4).toString('ascii'), 'RIFF');
+  assert.equal(wav.subarray(8, 12).toString('ascii'), 'WAVE');
+  assert.equal(wav.readUInt16LE(20), 1);     // PCM
+  assert.equal(wav.readUInt16LE(22), 1);     // Mono
+  assert.equal(wav.readUInt32LE(24), 16000); // 16 kHz
+  assert.equal(wav.readUInt32LE(40), pcm.length * 2);
+  assert.equal(wav.readInt16LE(46), 1234);
+  assert.equal(wav.readInt16LE(48), -5678);
+});
+
+test('detectBleed catches delayed speaker echo into mic and preserves local crosstalk', () => {
+  const sysSignal = synthVoice(0.25, { f0: 190, formants: [650, 1900, 2900], amp: 0.45 });
+  const lagSamples = 320; // 20ms acoustic delay from speakers to mic
+  const micBleed = new Int16Array(FRAME_SAMPLES);
+  const tailStart = sysSignal.length - FRAME_SAMPLES;
+  for (let i = 0; i < FRAME_SAMPLES; i++) {
+    // Attenuated delayed echo (35% amplitude)
+    micBleed[i] = Math.round(sysSignal[tailStart - lagSamples + i] * 0.35);
+  }
+
+  const resBleed = detectBleed(micBleed, sysSignal);
+  assert.equal(resBleed.isBleed, true, `Expected bleed detected, got corr=${resBleed.correlation}`);
+  assert.ok(resBleed.correlation > 0.7);
+
+  // Local user talking loudly over remote speaker (different pitch/phase + higher energy)
+  const localVoice = synthVoice(0.02, { f0: 112, formants: [420, 1200, 2300], amp: 0.85, phase: 1.7 });
+  const resLocal = detectBleed(localVoice, sysSignal);
+  assert.equal(resLocal.isBleed, false, 'Strong local crosstalk should not be suppressed as bleed');
+
+  // Silent system track -> never bleed
+  const silentSys = new Int16Array(sysSignal.length);
+  const resSilent = detectBleed(micBleed, silentSys);
+  assert.equal(resSilent.isBleed, false);
+});
+
+test('extractVoiceFingerprint separates distinct voices and clusters same voice', () => {
+  const spkA1 = synthVoice(2.2, { f0: 110, formants: [450, 1250, 2400], amp: 0.35, phase: 0.1 });
+  const spkA2 = synthVoice(2.2, { f0: 114, formants: [460, 1270, 2420], amp: 0.26, phase: 1.9 });
+  const spkB1 = synthVoice(2.2, { f0: 230, formants: [780, 2250, 3200], amp: 0.32, phase: 0.4 });
+
+  const vA1 = extractVoiceFingerprint(spkA1);
+  const vA2 = extractVoiceFingerprint(spkA2);
+  const vB1 = extractVoiceFingerprint(spkB1);
+
+  assert.ok(vA1 && vA2 && vB1, 'All three voiced clips should produce fingerprints');
+  const simSame = cosineSimilarity(vA1, vA2);
+  const simDiff = cosineSimilarity(vA1, vB1);
+  assert.ok(simSame > 0.90, `Same speaker similarity expected >0.90, got ${simSame.toFixed(3)}`);
+  assert.ok(simDiff < 0.72, `Different speaker similarity expected <0.72, got ${simDiff.toFixed(3)}`);
+});
+
+/* ---------- 2. DualTrackChunker tests ---------- */
+
+test('DualTrackChunker separates mic vs sys, suppresses bleed, and splits long monologues', () => {
+  const chunker = new DualTrackChunker({ bleedSuppression: true });
+  const chunks = [];
+  chunker.on('chunk', c => chunks.push(c));
+
+  const silence = new Int16Array(FRAME_SAMPLES);
+  const feedFrames = (micBuf, sysBuf) => {
+    const n = Math.floor(Math.min(micBuf.length, sysBuf.length) / FRAME_SAMPLES);
+    for (let i = 0; i < n; i++) {
+      chunker.pushFrame(
+        micBuf.subarray(i * FRAME_SAMPLES, (i + 1) * FRAME_SAMPLES),
+        sysBuf.subarray(i * FRAME_SAMPLES, (i + 1) * FRAME_SAMPLES)
+      );
+    }
+  };
+
+  // Phase 1: Remote speaks for 2s with 30% delayed speaker bleed into mic -> should emit ONLY 'sys'
+  const remote2s = synthVoice(2.0, { f0: 205, formants: [700, 2100, 3000], amp: 0.4 });
+  const bledMic2s = new Int16Array(remote2s.length);
+  for (let i = 160; i < remote2s.length; i++) bledMic2s[i] = Math.round(remote2s[i - 160] * 0.3);
+  feedFrames(bledMic2s, remote2s);
+  // 3.4s silence to close short <8s turn
+  for (let i = 0; i < 170; i++) chunker.pushFrame(silence, silence);
+
+  assert.equal(chunks.length, 1, 'Bleed into mic should not emit a duplicate mic chunk');
+  assert.equal(chunks[0].track, 'sys');
+
+  // Phase 2: User speaks into mic for 2s while remote is silent -> should emit 'mic'
+  const mic2s = synthVoice(2.0, { f0: 115, formants: [450, 1250, 2400], amp: 0.35 });
+  feedFrames(mic2s, new Int16Array(mic2s.length));
+  for (let i = 0; i < 170; i++) chunker.pushFrame(silence, silence);
+
+  assert.equal(chunks.length, 2);
+  assert.equal(chunks[1].track, 'mic');
+
+  // Phase 3: Continuous 35s remote monologue with zero pauses -> must split cleanly at <=26s cap
+  const longSpeech = synthVoice(35.0, { f0: 180, formants: [620, 1800, 2800], amp: 0.32 });
+  feedFrames(new Int16Array(longSpeech.length), longSpeech);
+  chunker.flush();
+
+  const sysChunks = chunks.filter(c => c.track === 'sys');
+  assert.ok(sysChunks.length >= 3, `Expected monologue split into >=2 chunks + earlier chunk, got ${sysChunks.length}`);
+  for (const c of sysChunks) {
+    assert.ok(c.durationSec <= 26.5, `Chunk exceeded 26s cap: ${c.durationSec}s`);
+  }
+});
+
+/* ---------- 3. MeetingDiarizer tests ---------- */
+
+test('MeetingDiarizer attributes mic to Me, clusters two remote voices, respects custom renames and merges', () => {
+  const diarizer = new MeetingDiarizer({ meName: 'Don' });
+  const voiceA = synthVoice(2.5, { f0: 108, formants: [420, 1200, 2300], amp: 0.35, phase: 0.2 });
+  const voiceB = synthVoice(2.5, { f0: 235, formants: [800, 2300, 3250], amp: 0.35, phase: 0.9 });
+  const voiceA2 = synthVoice(2.5, { f0: 112, formants: [435, 1220, 2350], amp: 0.30, phase: 2.1 });
+
+  const idMe = diarizer.assignTurn({ track: 'mic', pcm: voiceA, startSec: 0, endSec: 2.5 });
+  assert.equal(idMe, 'me');
+
+  const id1 = diarizer.assignTurn({ track: 'sys', pcm: voiceA, startSec: 3, endSec: 5.5 });
+  const id2 = diarizer.assignTurn({ track: 'sys', pcm: voiceB, startSec: 6.5, endSec: 9.0 });
+  const id3 = diarizer.assignTurn({ track: 'sys', pcm: voiceA2, startSec: 10.5, endSec: 13.0 });
+
+  assert.equal(id1, 'remote_1');
+  assert.equal(id2, 'remote_2');
+  assert.equal(id3, 'remote_1', 'Returning voice A should cluster back to remote_1');
+
+  // Manual rename should never be overwritten by AI naming
+  diarizer.renameSpeaker('remote_1', 'Marcus', true);
+  const applied = diarizer.applyAiNames({ remote_1: 'WrongName', remote_2: 'Sarah' });
+  assert.equal(applied.length, 1);
+  assert.equal(applied[0].speakerId, 'remote_2');
+  assert.equal(diarizer.getSpeakers().remote_1.name, 'Marcus');
+  assert.equal(diarizer.getSpeakers().remote_2.name, 'Sarah');
+
+  // Merge remote_2 into remote_1
+  assert.equal(diarizer.mergeSpeakers('remote_2', 'remote_1'), true);
+  assert.equal(diarizer.getSpeakers().remote_2, undefined);
+  assert.equal(diarizer.getSpeakers().remote_1.segmentCount, 3);
+});
+
+/* ---------- 4. Meeting Detection Classifier tests ---------- */
+
+test('classifySnapshot and MeetingDetectionTracker accurately detect real calls without false positives', () => {
+  // YouTube playing in Brave -> NO match
+  assert.equal(classifySnapshot({
+    capture: [],
+    render: [{ pid: 100, name: 'brave' }],
+    windows: [{ pid: 100, name: 'brave', title: 'Cool Video - YouTube - Brave' }]
+  }), null);
+
+  // Idle Discord chat open (no mic) -> NO match
+  assert.equal(classifySnapshot({
+    capture: [],
+    render: [{ pid: 200, name: 'discord' }],
+    windows: [{ pid: 200, name: 'discord', title: '#general - Discord' }]
+  }), null);
+
+  // Voxa itself using mic -> excluded
+  assert.equal(classifySnapshot({
+    capture: [{ pid: 300, name: 'voxa' }, { pid: 301, name: 'powershell' }],
+    render: [],
+    windows: [{ pid: 300, name: 'voxa', title: 'Voxa Dictation' }]
+  }), null);
+
+  // Idle Teams Chat (including unread counts "(1) "), Zoom Workplace, generic Webex with render audio (no mic) -> NO false positive
+  assert.equal(classifySnapshot({
+    capture: [],
+    render: [{ pid: 401, name: 'ms-teams' }],
+    windows: [{ pid: 401, name: 'ms-teams', title: 'Chat | Alex | Microsoft Teams' }]
+  }), null);
+  assert.equal(classifySnapshot({
+    capture: [],
+    render: [{ pid: 401, name: 'ms-teams' }],
+    windows: [{ pid: 401, name: 'ms-teams', title: '(1) Chat | Alex | Microsoft Teams' }]
+  }), null);
+  assert.equal(classifySnapshot({
+    capture: [],
+    render: [{ pid: 401, name: 'ms-teams' }],
+    windows: [{ pid: 401, name: 'ms-teams', title: '(2) Calendar | Microsoft Teams' }]
+  }), null);
+  assert.equal(classifySnapshot({
+    capture: [],
+    render: [{ pid: 402, name: 'zoom' }],
+    windows: [{ pid: 402, name: 'zoom', title: 'Zoom Workplace' }]
+  }), null);
+  assert.equal(classifySnapshot({
+    capture: [],
+    render: [{ pid: 403, name: 'webex' }],
+    windows: [{ pid: 403, name: 'webex', title: 'Webex' }]
+  }), null);
+
+  // Active Microsoft Teams call
+  const teamsSnap = {
+    capture: [{ pid: 400, name: 'ms-teams' }],
+    render: [{ pid: 400, name: 'ms-teams' }],
+    windows: [{ pid: 400, name: 'ms-teams', title: 'Q4 Roadmap Sync | Microsoft Teams' }]
+  };
+  const teamsCand = classifySnapshot(teamsSnap);
+  assert.equal(teamsCand.app, 'Microsoft Teams');
+  assert.match(teamsCand.title, /Q4 Roadmap Sync/);
+
+  // Active Google Meet in Chrome
+  const meetCand = classifySnapshot({
+    capture: [{ pid: 500, name: 'chrome' }],
+    render: [{ pid: 500, name: 'chrome' }],
+    windows: [{ pid: 500, name: 'chrome', title: 'Meet - abc-defg-hij - Google Chrome' }]
+  });
+  assert.equal(meetCand.app, 'Google Meet');
+
+  // Tracker debounce (2 scans to confirm, dismiss suppresses, call end resets)
+  const tracker = new MeetingDetectionTracker({ confirmScans: 2, endScans: 2 });
+  assert.equal(tracker.update(teamsSnap), null); // 1st scan: pending
+  const ev = tracker.update(teamsSnap);          // 2nd scan: confirmed!
+  assert.equal(ev.type, 'detected');
+  assert.equal(ev.meeting.app, 'Microsoft Teams');
+
+  tracker.dismiss(ev.meeting.sessionKey);
+  assert.equal(tracker.update(teamsSnap), null); // already active/dismissed
+
+  // Call ends after 2 empty scans
+  const emptySnap = { capture: [], render: [], windows: [] };
+  assert.equal(tracker.update(emptySnap), null);
+  const endEv = tracker.update(emptySnap);
+  assert.equal(endEv.type, 'ended');
+});
+
+/* ---------- 5. MeetingStore & Markdown Export tests ---------- */
+
+test('MeetingStore persists atomically, searches transcripts, rejects bad IDs, and exports Markdown', async () => {
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'voxa-store-test-'));
+  try {
+    const store = new MeetingStore(tmpDir);
+    const id = createMeetingId(new Date('2026-12-16T14:00:00Z'));
+    const meeting = {
+      id,
+      title: 'Architecture Review',
+      app: 'Microsoft Teams',
+      createdAt: Date.now(),
+      endedAt: Date.now() + 600000,
+      durationSec: 600,
+      status: 'ready',
+      participants: ['Don', 'Sarah'],
+      speakers: {
+        me: { id: 'me', name: 'Don', track: 'mic', customName: true, color: '#ff2e93', segmentCount: 1 },
+        remote_1: { id: 'remote_1', name: 'Sarah', track: 'sys', customName: true, color: '#58c4ff', segmentCount: 1 }
+      },
+      segments: [
+        { id: 'seg_1', speakerId: 'me', track: 'mic', startSec: 12, endSec: 20, text: 'Let us ship WASAPI loopback on Friday.' },
+        { id: 'seg_2', speakerId: 'remote_1', track: 'sys', startSec: 22, endSec: 30, text: 'Sounds good, I will review the NSIS installer.' }
+      ],
+      notes: 'Double check WDA_EXCLUDEFROMCAPTURE flag.',
+      summary: {
+        overview: 'Aligned on Friday release of WASAPI meeting recorder.',
+        keyPoints: ['Dual-channel WASAPI loopback confirmed [00:12]'],
+        decisions: ['Ship on Friday'],
+        actionItems: [{ owner: 'Sarah', task: 'Review NSIS installer', due: 'Thursday', done: false }]
+      },
+      qa: []
+    };
+
+    await store.saveMeeting(meeting);
+    const loaded = await store.getMeeting(id);
+    assert.equal(loaded.title, 'Architecture Review');
+    assert.equal(loaded.segments.length, 2);
+
+    // Search hits deep transcript text
+    const hits = await store.listMeetings('NSIS installer');
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].id, id);
+
+    // Search miss
+    assert.equal((await store.listMeetings('nonexistent-xyz')).length, 0);
+
+    // Path traversal rejected
+    await assert.rejects(() => store.getMeeting('../voxa-data'), /Invalid meeting ID/);
+
+    // Markdown exports
+    const md = exportFullMarkdown(loaded);
+    assert.match(md, /# Architecture Review/);
+    assert.match(md, /- \[ \] \*\*Sarah:\*\* Review NSIS installer _\(Thursday\)_/);
+    assert.match(md, /\*\*\[00:12\] Don:\*\* Let us ship WASAPI loopback on Friday\./);
+    assert.match(exportSummaryMarkdown(loaded), /## Decisions/);
+
+    // Delete cleans up file & index
+    await store.deleteMeeting(id);
+    assert.equal((await store.listMeetings()).length, 0);
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+/* ---------- 6. GroqMeetingClient retry, hallucination filter, and fallback tests ---------- */
+
+test('GroqMeetingClient retries 429, filters hallucinations, and falls back from 120b to 20b', async () => {
+  assert.equal(isLikelyHallucination({ text: 'Thank you.', no_speech_prob: 0.6, avg_logprob: -0.5 }, 0.015), true);
+  assert.equal(isLikelyHallucination({ text: 'We should deploy at 3pm.', no_speech_prob: 0.05, avg_logprob: -0.15 }, 0.06), false);
+
+  const parsed = extractJsonObject('```json\n{"overview":"Done","keyPoints":["A"]}\n```');
+  assert.equal(parsed.overview, 'Done');
+
+  // Mock fetch: Whisper returns 429 once then 200 verbose_json
+  let whisperCalls = 0;
+  let usageSecs = 0;
+  const mockFetch = async (url, init) => {
+    if (url.includes('/audio/transcriptions')) {
+      whisperCalls++;
+      if (whisperCalls === 1) {
+        return { status: 429, ok: false, headers: new Headers({ 'retry-after': '0.01' }), text: async () => 'rate limited' };
+      }
+      return {
+        status: 200,
+        ok: true,
+        headers: new Headers(),
+        text: async () => JSON.stringify({
+          duration: 3.5,
+          language: 'en',
+          segments: [
+            { start: 0, end: 1.2, text: 'Thank you.', no_speech_prob: 0.92, avg_logprob: -1.1 },
+            { start: 1.3, end: 3.4, text: 'Budget is approved for Q1.', no_speech_prob: 0.04, avg_logprob: -0.12 }
+          ]
+        })
+      };
+    }
+    if (url.includes('/chat/completions')) {
+      const body = JSON.parse(init.body);
+      if (body.model === 'openai/gpt-oss-120b') {
+        return { status: 503, ok: false, headers: new Headers(), text: async () => 'overloaded' };
+      }
+      return {
+        status: 200,
+        ok: true,
+        headers: new Headers(),
+        text: async () => JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ title: 'Q1 Budget Sync', overview: 'Budget approved.', keyPoints: ['Q1 approved'], decisions: ['Approve budget'], actionItems: [] }) } }]
+        })
+      };
+    }
+    throw new Error('Unexpected URL ' + url);
+  };
+
+  const client = new GroqMeetingClient({
+    getConfig: () => ({ engine: 'groq', groqKey: 'gsk_testkey_12345678901234567890', lang: 'auto' }),
+    fetchImpl: mockFetch,
+    onUsage: secs => { usageSecs += secs; }
+  });
+
+  const tr = await client.transcribeChunk({ id: 'chk_1', pcm: new Int16Array(16000 * 2), durationSec: 2, rms: 0.05 });
+  assert.equal(whisperCalls, 2);
+  assert.equal(usageSecs, 3.5);
+  assert.equal(tr.segments.length, 1);
+  assert.equal(tr.segments[0].text, 'Budget is approved for Q1.');
+
+  const summary = await client.generateSummary({
+    title: 'Meeting',
+    segments: [{ speakerId: 'me', startSec: 1.3, text: 'Budget is approved for Q1.' }],
+    speakers: { me: { name: 'Don' } },
+    notes: ''
+  });
+  assert.equal(summary.model, 'openai/gpt-oss-20b');
+  assert.equal(summary.suggestedTitle, 'Q1 Budget Sync');
+  assert.deepEqual(summary.decisions, ['Approve budget']);
+
+  // Verify excerpt retriever bounds huge transcripts
+  const hugeSegs = Array.from({ length: 1200 }, (_, i) => ({
+    speakerId: 'me',
+    startSec: i * 5,
+    text: i === 800 ? 'The PostgreSQL failover test passed in 14 seconds.' : `Routine status update number ${i} discussing general operations.`
+  }));
+  const excerpts = retrieveRelevantExcerpts('What happened with PostgreSQL failover?', hugeSegs, { me: { name: 'Don' } }, 4000);
+  assert.ok(excerpts.length <= 4000);
+  assert.match(excerpts, /PostgreSQL failover test passed/);
+});
+
+/* ---------- 7. Regression tests for adversarial review findings ---------- */
+
+test('GroqMeetingClient enforces local privacy mode and aborts stalled response bodies', async () => {
+  let fetchCalled = 0;
+  const mockFetch = async () => {
+    fetchCalled++;
+    return { status: 200, ok: true, headers: new Headers(), text: async () => '{}' };
+  };
+
+  // Local engine with empty localCmd + valid groqKey MUST NOT send audio or text to Groq
+  const localClient = new GroqMeetingClient({
+    getConfig: () => ({ engine: 'local', localCmd: '', groqKey: 'gsk_testkey_12345678901234567890' }),
+    fetchImpl: mockFetch
+  });
+  await assert.rejects(
+    () => localClient.transcribeChunk({ id: 'chk_p', pcm: new Int16Array(16000), durationSec: 1 }),
+    /Local command is empty/
+  );
+  await assert.rejects(
+    () => localClient.generateSummary({ title: 'Private', segments: [{ speakerId: 'me', startSec: 0, text: 'Secret' }], speakers: { me: { name: 'Me' } } }),
+    /Cloud Groq AI is disabled/
+  );
+  assert.equal(fetchCalled, 0, 'Local mode must never hit Groq HTTP endpoint');
+
+  // Builtin engine also fails closed
+  const builtinClient = new GroqMeetingClient({
+    getConfig: () => ({ engine: 'builtin', groqKey: 'gsk_testkey_12345678901234567890' }),
+    fetchImpl: mockFetch
+  });
+  await assert.rejects(
+    () => builtinClient.transcribeChunk({ id: 'chk_b', pcm: new Int16Array(16000), durationSec: 1 }),
+    /not supported/
+  );
+  assert.equal(fetchCalled, 0);
+
+  // Stalled body after headers must abort within timeoutMs
+  const stalledClient = new GroqMeetingClient({
+    getConfig: () => ({ engine: 'groq', groqKey: 'gsk_testkey_12345678901234567890' }),
+    fetchImpl: async (_, init) => ({
+      status: 200,
+      ok: true,
+      headers: new Headers(),
+      text: () => new Promise((_, reject) => {
+        init.signal.addEventListener('abort', () => {
+          const e = new Error('aborted');
+          e.name = 'AbortError';
+          reject(e);
+        });
+      })
+    })
+  });
+  await assert.rejects(
+    () => stalledClient.chatCompletion([{ role: 'user', content: 'hi' }], { model: 'openai/gpt-oss-20b', timeoutMs: 25 }),
+    /aborted/
+  );
+});
+
+test('MeetingStore recovers corrupt index without hiding existing meetings and emits no unhandledRejection', async () => {
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'voxa-store-reg-'));
+  let unhandled = 0;
+  const onUnhandled = () => { unhandled++; };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const store = new MeetingStore(tmpDir);
+    const id1 = createMeetingId(new Date('2026-12-16T10:00:00Z'));
+    const id2 = createMeetingId(new Date('2026-12-16T11:00:00Z'));
+    await store.saveMeeting({ id: id1, title: 'Existing One', createdAt: 1000, status: 'ready', segments: [], speakers: {} });
+
+    // Corrupt index.json
+    await fs.promises.writeFile(store.indexPath, '{CORRUPT JSON', 'utf8');
+
+    // Save a second meeting -> index must rebuild and retain Existing One!
+    await store.saveMeeting({ id: id2, title: 'Second One', createdAt: 2000, status: 'ready', segments: [], speakers: {} });
+    const listed = await store.listMeetings();
+    assert.equal(listed.length, 2, 'Corrupt index recovery must preserve existing meetings');
+
+    // Simulate failed write -> must reject caller cleanly with zero unhandledRejection and zero leftover .tmp files
+    const badStore = new MeetingStore(path.join(tmpDir, 'bad'));
+    const origWrite = fs.promises.writeFile;
+    fs.promises.writeFile = async () => { throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }); };
+    try {
+      await assert.rejects(() => badStore.saveMeeting({ id: id1, title: 'Fail', createdAt: 1, segments: [], speakers: {} }), /ENOSPC/);
+    } finally {
+      fs.promises.writeFile = origWrite;
+    }
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(unhandled, 0, 'Store write failure must not emit unhandledRejection');
+    const leftovers = (await fs.promises.readdir(path.join(tmpDir, 'bad')).catch(() => [])).filter(f => f.includes('.tmp.'));
+    assert.equal(leftovers.length, 0);
+  } finally {
+    process.removeListener('unhandledRejection', onUnhandled);
+    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('MeetingCoordinator merges speakers, preserves concurrent edits during Ask, and does not resurrect deleted meetings', async () => {
+  const Module = require('module');
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'voxa-coord-reg-'));
+  const origLoad = Module._load;
+  Module._load = function (req, parent, isMain) {
+    if (req === 'electron') {
+      return {
+        ipcMain: { handle() {}, on() {}, removeListener() {} },
+        dialog: { showSaveDialog: async () => ({ canceled: true }) },
+        BrowserWindow: class {
+          constructor() { this.webContents = { once() {}, send() {} }; }
+          setAlwaysOnTop() {} setVisibleOnAllWorkspaces() {} setContentProtection() {} setMenu() {}
+          on() {} loadFile() {} getBounds() { return { x: 0, y: 0, width: 344, height: 58 }; } setBounds() {}
+          isVisible() { return false; } showInactive() {} hide() {} destroy() {} isDestroyed() { return false; }
+        },
+        screen: { getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }) }
+      };
+    }
+    return origLoad.apply(this, arguments);
+  };
+  try {
+    delete require.cache[require.resolve('../meetings/coordinator')];
+    const { MeetingCoordinator } = require('../meetings/coordinator');
+    const coord = new MeetingCoordinator({ voxaDir: tmpDir, meetingsDir: path.join(tmpDir, 'meetings') });
+    coord.cfg.engine = 'groq';
+    coord.cfg.groqKey = 'gsk_testkey_12345678901234567890';
+
+    const id = createMeetingId(new Date('2026-12-16T12:00:00Z'));
+    await coord.store.saveMeeting({
+      id,
+      title: 'Merge & Race Test',
+      createdAt: Date.now(),
+      status: 'ready',
+      participants: [],
+      speakers: {
+        me: { id: 'me', name: 'Don', track: 'mic', customName: false, color: '#ff2e93', segmentCount: 0 },
+        remote_1: { id: 'remote_1', name: 'Sarah', track: 'sys', customName: true, color: '#58c4ff', segmentCount: 1 },
+        remote_2: { id: 'remote_2', name: 'Speaker 2', track: 'sys', customName: false, color: '#a78bfa', segmentCount: 1 }
+      },
+      segments: [
+        { id: 'seg_1', speakerId: 'remote_1', track: 'sys', startSec: 1, endSec: 4, text: 'Hello.' },
+        { id: 'seg_2', speakerId: 'remote_2', track: 'sys', startSec: 5, endSec: 8, text: 'World.' }
+      ],
+      notes: 'original notes',
+      summary: null,
+      qa: []
+    });
+
+    // 1. Merge speaker with existing segments (previously threw targetSpeakerId ReferenceError)
+    const merged = await coord.mergeSpeakers(id, 'remote_2', 'remote_1');
+    assert.equal(merged.speakers.remote_2, undefined);
+    assert.equal(merged.speakers.remote_1.segmentCount, 2);
+    assert.equal(merged.segments[1].speakerId, 'remote_1');
+
+    // 2. Concurrent notes edit during Ask must NOT be clobbered by Ask's stale snapshot
+    let releaseAsk;
+    coord.groq.askMeeting = () => new Promise(res => { releaseAsk = () => res({ answer: 'Answer 1', model: 'test' }); });
+    const askP = coord.askMeeting(id, 'Question 1');
+    await new Promise(r => setTimeout(r, 10));
+    await coord.updateMeetingMeta(id, { notes: 'updated notes during ask' });
+    releaseAsk();
+    const askRes = await askP;
+    assert.equal(askRes.meeting.notes, 'updated notes during ask');
+    assert.equal(askRes.meeting.qa.length, 1);
+
+    // 3. Deleting a meeting while Ask is in flight must NOT resurrect it on disk
+    let releaseAsk2;
+    coord.groq.askMeeting = () => new Promise(res => { releaseAsk2 = () => res({ answer: 'Late', model: 'test' }); });
+    const askP2 = coord.askMeeting(id, 'Question 2');
+    await new Promise(r => setTimeout(r, 10));
+    await coord.deleteMeeting(id);
+    releaseAsk2();
+    const askRes2 = await askP2;
+    assert.equal(askRes2.meeting, null);
+    assert.equal((await coord.store.listMeetings()).length, 0, 'Deleted meeting must stay deleted');
+  } finally {
+    Module._load = origLoad;
+    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+/* ---------- 8. Round 2 regression tests ---------- */
+
+test('Round 2 regressions: mid-queue privacy switch, concurrent title+notes, coalescing rapid speech, stop ENOSPC recovery', async () => {
+  // 1. Mid-queue switch from groq -> local must prevent queued upload from hitting cloud
+  let cfg = { engine: 'groq', groqKey: 'gsk_testkey_12345678901234567890', lang: 'en' };
+  let releaseFirst;
+  const sentUrls = [];
+  const client = new GroqMeetingClient({
+    getConfig: () => cfg,
+    maxConcurrency: 1,
+    fetchImpl: async url => {
+      sentUrls.push(url);
+      if (sentUrls.length === 1) {
+        await new Promise(r => { releaseFirst = r; });
+      }
+      return { status: 200, ok: true, headers: new Headers(), text: async () => JSON.stringify({ duration: 1, segments: [] }) };
+    }
+  });
+  const p1 = client.transcribeChunk({ id: 'q1', pcm: new Int16Array(16000), durationSec: 1, rms: 0.1 });
+  const p2 = client.transcribeChunk({ id: 'q2', pcm: new Int16Array(16000), durationSec: 1, rms: 0.1 });
+  await new Promise(r => setTimeout(r, 15));
+  cfg.engine = 'local'; // Switch to Local while q2 is waiting in queue!
+  releaseFirst();
+  await p1;
+  await assert.rejects(() => p2, /Cloud Groq AI is disabled/);
+  assert.equal(sentUrls.length, 1, 'Queued chunk must not upload to cloud after switching to Local');
+
+  // 2. True 4 simulated minutes (240 alternating 1s replies) must retain speech AND stay under 18 RPM
+  const chunker = new DualTrackChunker({ bleedSuppression: false });
+  const emitted = [];
+  chunker.on('chunk', c => emitted.push(c));
+  const vMic = synthVoice(1.0, { f0: 115, amp: 0.35 });
+  const vSys = synthVoice(1.0, { f0: 215, amp: 0.35 });
+  const sil1s = new Int16Array(SAMPLE_RATE);
+  for (let turn = 0; turn < 240; turn++) {
+    const a = turn % 2 === 0 ? vMic : sil1s;
+    const b = turn % 2 === 0 ? sil1s : vSys;
+    for (let i = 0; i < SAMPLE_RATE; i += FRAME_SAMPLES) {
+      chunker.pushFrame(a.subarray(i, i + FRAME_SAMPLES), b.subarray(i, i + FRAME_SAMPLES));
+    }
+  }
+  chunker.flush();
+  const totalSpeechSec = emitted.reduce((acc, c) => acc + c.speechSec, 0);
+  const rpm = emitted.length / 4; // 4 simulated minutes
+  assert.ok(emitted.length >= 10 && rpm <= 16.5, `Expected 10..66 chunks (<=16.5 RPM) for 4 min alternating speech, got ${emitted.length} (${rpm.toFixed(1)} RPM)`);
+  assert.ok(totalSpeechSec >= 220, `Expected >=220s of 240s speech retained, got ${totalSpeechSec.toFixed(1)}s`);
+
+  // 3. Coordinator concurrent title + notes update and ENOSPC stop recovery
+  const Module = require('module');
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'voxa-r2-reg-'));
+  const origLoad = Module._load;
+  Module._load = function (req) {
+    if (req === 'electron') {
+      return {
+        ipcMain: { handle() {}, on() {}, removeListener() {} },
+        dialog: { showSaveDialog: async () => ({ canceled: true }) },
+        BrowserWindow: class {
+          constructor() { this.webContents = { once() {}, send() {} }; }
+          setAlwaysOnTop() {} setVisibleOnAllWorkspaces() {} setContentProtection() {} setMenu() {}
+          on() {} loadFile() {} getBounds() { return { x: 0, y: 0, width: 344, height: 58 }; } setBounds() {}
+          isVisible() { return false; } showInactive() {} hide() {} destroy() {} isDestroyed() { return false; }
+        },
+        screen: { getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }) }
+      };
+    }
+    return origLoad.apply(this, arguments);
+  };
+  try {
+    delete require.cache[require.resolve('../meetings/coordinator')];
+    const { MeetingCoordinator } = require('../meetings/coordinator');
+    let trayState = false;
+    const emittedEvents = [];
+    const coord = new MeetingCoordinator({
+      voxaDir: tmpDir,
+      meetingsDir: path.join(tmpDir, 'meetings'),
+      onTrayUpdate: a => { trayState = a; }
+    });
+    coord._emitRenderer = (type, payload) => emittedEvents.push({ type, ...payload });
+    coord.cfg.engine = 'groq';
+    coord.cfg.groqKey = 'gsk_testkey_12345678901234567890';
+
+    const id = createMeetingId(new Date('2026-12-16T13:00:00Z'));
+    await coord.store.saveMeeting({ id, title: 'Old Title', notes: 'Old Notes', createdAt: Date.now(), status: 'ready', segments: [], speakers: {}, participants: [], qa: [] });
+
+    // Concurrent title + notes updates must preserve BOTH fields
+    await Promise.all([
+      coord.updateMeetingMeta(id, { title: 'New Title' }),
+      coord.updateMeetingMeta(id, { notes: 'New Notes' })
+    ]);
+    const both = await coord.store.getMeeting(id);
+    assert.equal(both.title, 'New Title');
+    assert.equal(both.notes, 'New Notes');
+
+    // Keep recording from floating window must emit call_ended_cleared to main renderer
+    coord.session = {
+      meeting: { id, title: 'Live', segments: [], speakers: {}, status: 'recording' },
+      diarizer: new MeetingDiarizer({ meName: 'Don' }),
+      chunker: new DualTrackChunker(),
+      chunkQueue: [],
+      activeWorkers: 0,
+      drainWaiters: [],
+      drainPromise: null,
+      paused: false,
+      accumulatedSec: 5,
+      resumedAt: Date.now(),
+      callEndedBanner: true,
+      callEndIgnored: false,
+      stopping: false
+    };
+    trayState = true;
+    coord._handleFloatAction('keep_recording');
+    assert.ok(emittedEvents.some(e => e.type === 'call_ended_cleared'));
+
+    // ENOSPC during final save in stopMeeting must still clear session & tray so user is not wedged
+    const origSave = coord.store.saveMeeting.bind(coord.store);
+    coord.store.saveMeeting = async () => { throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }); };
+    await assert.rejects(() => coord.stopMeeting(), /ENOSPC/);
+    coord.store.saveMeeting = origSave;
+    assert.equal(coord.session, null, 'Session must clear after stop save failure');
+    assert.equal(trayState, false, 'Tray must reset after stop save failure');
+
+    // Startup recovery must serialize with deleteMeeting and never resurrect a deleted meeting
+    const recId = createMeetingId(new Date('2026-12-16T13:30:00Z'));
+    await coord.store.saveMeeting({ id: recId, title: 'Crashed', status: 'recording', createdAt: Date.now(), segments: [], speakers: {} });
+    await Promise.all([
+      coord._recoverInterruptedMeetings(),
+      coord.deleteMeeting(recId)
+    ]);
+    const remaining = (await coord.store.listMeetings()).filter(m => m.id === recId);
+    assert.equal(remaining.length, 0, 'Startup recovery must not resurrect a concurrently deleted meeting');
+  } finally {
+    Module._load = origLoad;
+    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+  }
+});

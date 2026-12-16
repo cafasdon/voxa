@@ -1,0 +1,668 @@
+'use strict';
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const cp = require('child_process');
+const { pcm16ToWav } = require('./audio-dsp');
+
+const GROQ_BASE = 'https://api.groq.com/openai/v1';
+const WHISPER_MODEL = 'whisper-large-v3-turbo';
+const SUMMARY_MODEL = 'openai/gpt-oss-120b';
+const FAST_MODEL = 'openai/gpt-oss-20b';
+
+// Common Whisper phantom hallucinations on near-silent clips
+const HALLUCINATION_PATTERNS = [
+  /^thank(s| you)( very much)?[.!]*$/i,
+  /^thanks for watching[.!]*$/i,
+  /^please subscribe[.!]*$/i,
+  /^subtitles? by\b/i,
+  /^amara\.org/i,
+  /^\s*\.+\s*$/,
+  /^you[.!]*$/i,
+  /^bye[.!]*$/i,
+  /^obrigado[.!]*$/i,
+  /^legendas?\b/i
+];
+
+function sleep(ms) {
+  return new Promise(r => setTimeout(r, ms));
+}
+
+function formatTimestamp(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  const pad = n => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
+}
+
+function isLikelyHallucination(seg, chunkRms) {
+  const text = String(seg.text || '').trim();
+  if (!text) return true;
+  const noSpeech = typeof seg.no_speech_prob === 'number' ? seg.no_speech_prob : 0;
+  const avgLogprob = typeof seg.avg_logprob === 'number' ? seg.avg_logprob : 0;
+  const compression = typeof seg.compression_ratio === 'number' ? seg.compression_ratio : 1;
+
+  if (noSpeech > 0.78 && avgLogprob < -0.85) return true;
+  if (noSpeech > 0.90) return true;
+  if (compression > 2.8 && text.length > 30) return true; // repetitive loop hallucination
+
+  if (chunkRms < 0.022 || noSpeech > 0.45) {
+    if (HALLUCINATION_PATTERNS.some(re => re.test(text))) return true;
+  }
+  return false;
+}
+
+function extractJsonObject(raw) {
+  const txt = String(raw || '').trim();
+  const fenced = txt.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : txt;
+  try {
+    return JSON.parse(candidate);
+  } catch {
+    const start = candidate.indexOf('{');
+    const end = candidate.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(candidate.slice(start, end + 1));
+      } catch {}
+    }
+    return null;
+  }
+}
+
+/**
+ * Format transcript lines as "[MM:SS] SpeakerName: text"
+ */
+function formatTranscriptText(segments, speakers) {
+  const lines = [];
+  for (const s of segments || []) {
+    const sp = speakers?.[s.speakerId];
+    const name = sp ? sp.name : (s.speakerId === 'me' ? 'Me' : s.speakerId);
+    lines.push(`[${formatTimestamp(s.startSec)}] ${name}: ${s.text}`);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Simple lexical scorer for selecting the most relevant excerpts of very long transcripts
+ * when answering "Ask this meeting" questions.
+ */
+function retrieveRelevantExcerpts(question, segments, speakers, maxChars = 36000) {
+  const full = formatTranscriptText(segments, speakers);
+  if (full.length <= maxChars) return full;
+
+  const qTerms = String(question || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .split(/\s+/)
+    .filter(w => w.length >= 3);
+
+  const termSet = new Set(qTerms);
+  const scored = segments.map((seg, idx) => {
+    const words = `${speakers?.[seg.speakerId]?.name || ''} ${seg.text}`.toLowerCase();
+    let score = 0;
+    for (const t of termSet) {
+      if (words.includes(t)) score += 2;
+    }
+    // Small recency & length bonus
+    if (seg.text.length > 40) score += 0.3;
+    return { idx, score };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+  const lineOf = i => {
+    const seg = segments[i];
+    const sp = speakers?.[seg.speakerId];
+    const name = sp ? sp.name : seg.speakerId;
+    return `[${formatTimestamp(seg.startSec)}] ${name}: ${seg.text}`;
+  };
+
+  // Fill character budget in descending relevance order so top matches are never truncated
+  const picked = new Set();
+  let budget = 0;
+  for (const item of scored) {
+    for (const d of [0, -1, 1]) {
+      const k = item.idx + d;
+      if (k < 0 || k >= segments.length || picked.has(k)) continue;
+      const cost = lineOf(k).length + 6;
+      if (budget + cost > maxChars) continue;
+      picked.add(k);
+      budget += cost;
+    }
+    if (budget >= maxChars - 80) break;
+  }
+
+  const ordered = [...picked].sort((a, b) => a - b);
+  const out = [];
+  let lastIdx = -2;
+  for (const i of ordered) {
+    const line = lineOf(i);
+    const gap = i > lastIdx + 1 && out.length > 0 ? '...\n' : '';
+    out.push(gap + line);
+    lastIdx = i;
+  }
+  return out.join('\n');
+}
+
+class GroqMeetingClient {
+  constructor(opts = {}) {
+    this.getConfig = opts.getConfig || (() => ({}));
+    this.fetchImpl = opts.fetchImpl || global.fetch;
+    this.onUsage = opts.onUsage || (() => {});
+    this.onStatus = opts.onStatus || (() => {});
+    this.maxRpm = opts.maxRpm || 18;
+    this.maxConcurrency = opts.maxConcurrency || 2;
+    this._requestTimes = [];
+    this._inFlight = 0;
+    this._queue = [];
+    this._drainTimer = null;
+    this._localInFlight = 0;
+    this._localQueue = [];
+  }
+
+  _requireKey() {
+    const cfg = this.getConfig() || {};
+    if (cfg.engine && cfg.engine !== 'groq') {
+      throw new Error(`Cloud Groq AI is disabled while Speech engine is set to "${cfg.engine}". Switch to Groq in Settings to use cloud AI.`);
+    }
+    const key = String(cfg.groqKey || '').trim();
+    if (!/^[A-Za-z0-9_\-]{20,}$/.test(key)) {
+      throw new Error('Groq API key is missing or invalid. Add your free key in Settings.');
+    }
+    return key;
+  }
+
+  async _scheduleLocal(fn) {
+    return new Promise((resolve, reject) => {
+      this._localQueue.push({ fn, resolve, reject });
+      this._drainLocal();
+    });
+  }
+
+  _drainLocal() {
+    while (this._localInFlight < 1 && this._localQueue.length > 0) {
+      const item = this._localQueue.shift();
+      this._localInFlight++;
+      Promise.resolve()
+        .then(() => item.fn())
+        .then(res => item.resolve(res), err => item.reject(err))
+        .finally(() => {
+          this._localInFlight--;
+          this._drainLocal();
+        });
+    }
+  }
+
+  async _schedule(fn) {
+    return new Promise((resolve, reject) => {
+      this._queue.push({ fn, resolve, reject });
+      this._drain();
+    });
+  }
+
+  _drain() {
+    while (this._inFlight < this.maxConcurrency && this._queue.length > 0) {
+      const now = Date.now();
+      this._requestTimes = this._requestTimes.filter(t => t > now - 60000);
+      if (this._requestTimes.length >= this.maxRpm) {
+        if (!this._drainTimer) {
+          const waitMs = Math.max(250, this._requestTimes[0] + 60050 - now);
+          this.onStatus(`Rate-limit pacing (${Math.ceil(waitMs / 1000)}s)…`);
+          this._drainTimer = setTimeout(() => {
+            this._drainTimer = null;
+            this._drain();
+          }, waitMs);
+        }
+        return;
+      }
+      const item = this._queue.shift();
+      this._inFlight++;
+      this._requestTimes.push(Date.now());
+      Promise.resolve()
+        .then(() => item.fn())
+        .then(res => item.resolve(res), err => item.reject(err))
+        .finally(() => {
+          this._inFlight--;
+          this._drain();
+        });
+    }
+  }
+
+  /**
+   * Transcribe one audio chunk (Int16Array @ 16 kHz) via Groq whisper-large-v3-turbo (verbose_json)
+   * or Local Whisper command if engine === 'local'. Fails closed if engine is local/builtin.
+   */
+  async transcribeChunk(chunk, opts = {}) {
+    const cfg = this.getConfig() || {};
+    const engine = cfg.engine || 'groq';
+    if (engine === 'local') {
+      if (!String(cfg.localCmd || '').trim()) {
+        throw new Error('Local Whisper engine is selected, but Local command is empty. Configure it in Settings.');
+      }
+      return this._scheduleLocal(() => this._transcribeLocal(chunk, cfg.localCmd));
+    }
+    if (engine !== 'groq') {
+      throw new Error(`Speech engine "${engine}" is not supported for meeting recording. Switch to Groq or Local Whisper in Settings.`);
+    }
+
+    this._requireKey(); // Fail fast synchronously before queuing
+    const wavBuf = pcm16ToWav(chunk.pcm);
+    const hint = String(opts.prompt || '').trim().slice(0, 500);
+    const lang = cfg.lang && cfg.lang !== 'auto' ? cfg.lang : '';
+
+    return this._schedule(async () => {
+      let lastErr = null;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        // Re-verify privacy/engine mode right before EVERY network attempt & retry
+        const apiKey = this._requireKey();
+        try {
+          const form = new FormData();
+          form.append('file', new Blob([wavBuf], { type: 'audio/wav' }), `${chunk.id || 'chunk'}.wav`);
+          form.append('model', WHISPER_MODEL);
+          form.append('response_format', 'verbose_json');
+          form.append('timestamp_granularities[]', 'segment');
+          form.append('temperature', '0');
+          if (lang) form.append('language', lang);
+          if (hint) form.append('prompt', hint);
+
+          const ac = new AbortController();
+          const timer = setTimeout(() => ac.abort(), opts.timeoutMs || 45000);
+          let res;
+          let bodyText = '';
+          try {
+            res = await this.fetchImpl(`${GROQ_BASE}/audio/transcriptions`, {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${apiKey}` },
+              body: form,
+              signal: ac.signal
+            });
+            if (res.status !== 429) {
+              bodyText = await res.text();
+            }
+          } finally {
+            clearTimeout(timer);
+          }
+
+          if (res.status === 429) {
+            const ra = parseFloat(res.headers?.get?.('retry-after') || '0');
+            const waitMs = Math.min(30000, Math.max(1500, (ra > 0 ? ra * 1000 : 2500 * Math.pow(2, attempt))));
+            this.onStatus(`Groq rate limit — retrying in ${Math.ceil(waitMs / 1000)}s…`);
+            await sleep(waitMs);
+            continue;
+          }
+
+          if (!res.ok) {
+            const msg = bodyText.slice(0, 220) || `HTTP ${res.status}`;
+            if (res.status >= 500 && attempt < 3) {
+              await sleep(1200 * (attempt + 1));
+              continue;
+            }
+            throw new Error(`Groq Whisper error (${res.status}): ${msg}`);
+          }
+
+          const data = JSON.parse(bodyText);
+          const billedSecs = Number(data.duration) || chunk.durationSec || (chunk.pcm.length / 16000);
+          this.onUsage(billedSecs);
+
+          const rawSegs = Array.isArray(data.segments) && data.segments.length > 0
+            ? data.segments
+            : (data.text && data.text.trim()
+              ? [{ start: 0, end: billedSecs, text: data.text.trim(), no_speech_prob: 0, avg_logprob: -0.2 }]
+              : []);
+
+          const cleanSegs = rawSegs
+            .filter(s => !isLikelyHallucination(s, chunk.rms || 0.05))
+            .map(s => ({
+              start: Math.max(0, Number(s.start) || 0),
+              end: Math.max(0, Number(s.end) || billedSecs),
+              text: String(s.text || '').trim(),
+              no_speech_prob: s.no_speech_prob,
+              avg_logprob: s.avg_logprob
+            }))
+            .filter(s => s.text.length > 0);
+
+          return {
+            language: data.language || lang || 'auto',
+            duration: billedSecs,
+            segments: cleanSegs
+          };
+        } catch (err) {
+          lastErr = err;
+          if (attempt < 3 && (err.name === 'AbortError' || /fetch|network|ECONN|ETIMEDOUT/i.test(String(err.message)))) {
+            await sleep(1200 * (attempt + 1));
+            continue;
+          }
+          break;
+        }
+      }
+      throw lastErr || new Error('Transcription failed');
+    });
+  }
+
+  async _transcribeLocal(chunk, localCmd) {
+    const tmpFile = path.join(os.tmpdir(), `voxa-mtg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.wav`);
+    try {
+      await fs.promises.writeFile(tmpFile, pcm16ToWav(chunk.pcm));
+      const cmd = localCmd.split('{file}').join(tmpFile);
+      const out = await new Promise((resolve, reject) => {
+        cp.exec(cmd, { timeout: 120000, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+          if (err && !stdout.trim()) return reject(new Error((stderr || err.message).slice(0, 200)));
+          resolve(stdout);
+        });
+      });
+      const text = out.replace(/\[[\d:.\s\->]+\]/g, '').replace(/\s+/g, ' ').trim();
+      return {
+        language: 'auto',
+        duration: chunk.durationSec,
+        segments: text ? [{ start: 0, end: chunk.durationSec, text }] : []
+      };
+    } finally {
+      await fs.promises.rm(tmpFile, { force: true }).catch(() => {});
+    }
+  }
+
+  /**
+   * Call Groq chat completions with primary model + automatic fallback model.
+   */
+  async chatCompletion(messages, opts = {}) {
+    this._requireKey(); // Fail fast before starting loop
+    const models = opts.model
+      ? [opts.model, opts.fallbackModel].filter(Boolean)
+      : [SUMMARY_MODEL, FAST_MODEL];
+
+    let lastErr = null;
+    for (const model of models) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        // Re-verify privacy/engine mode right before EVERY network attempt & retry
+        const apiKey = this._requireKey();
+        try {
+          const payload = {
+            model,
+            temperature: opts.temperature ?? 0.2,
+            reasoning_effort: opts.reasoningEffort || 'low',
+            max_completion_tokens: opts.maxTokens || 2400,
+            messages
+          };
+          const ac = new AbortController();
+          const timer = setTimeout(() => ac.abort(), opts.timeoutMs || 60000);
+          let res;
+          let raw = '';
+          try {
+            res = await this.fetchImpl(`${GROQ_BASE}/chat/completions`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${apiKey}`,
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify(payload),
+              signal: ac.signal
+            });
+            if (res.status !== 429) {
+              raw = await res.text();
+            }
+          } finally {
+            clearTimeout(timer);
+          }
+
+          if (res.status === 429) {
+            const ra = parseFloat(res.headers?.get?.('retry-after') || '0');
+            const waitMs = Math.min(20000, Math.max(1500, ra > 0 ? ra * 1000 : 2000 * (attempt + 1)));
+            await sleep(waitMs);
+            continue;
+          }
+
+          if (!res.ok) {
+            lastErr = new Error(`Groq chat (${model}, ${res.status}): ${raw.slice(0, 220)}`);
+            if (res.status >= 500 && attempt < 2) {
+              await sleep(1000 * (attempt + 1));
+              continue;
+            }
+            break; // try fallback model
+          }
+          const json = JSON.parse(raw);
+          const content = json.choices?.[0]?.message?.content;
+          if (!content) {
+            lastErr = new Error(`Empty response from ${model}`);
+            break;
+          }
+          return { text: content.trim(), model };
+        } catch (err) {
+          lastErr = err;
+          if (attempt < 2) {
+            await sleep(1000 * (attempt + 1));
+            continue;
+          }
+        }
+      }
+    }
+    throw lastErr || new Error('Groq chat completion failed');
+  }
+
+  /**
+   * Generate structured meeting summary (Overview, Key Points, Decisions, Action Items).
+   * Automatically runs hierarchical map-reduce when transcripts exceed ~44k chars (2+ hour meetings).
+   */
+  async generateSummary({ title, app, participants, notes, segments, speakers }) {
+    const transcript = formatTranscriptText(segments, speakers);
+    if (!transcript.trim() && !(notes || '').trim()) {
+      return {
+        overview: 'No transcript or notes captured for this meeting.',
+        keyPoints: [],
+        decisions: [],
+        actionItems: [],
+        generatedAt: Date.now(),
+        model: SUMMARY_MODEL
+      };
+    }
+
+    let sourceMaterial = transcript;
+    if (transcript.length > 44000) {
+      // Map-reduce for very long meetings (2+ hours)
+      const blocks = [];
+      const lines = transcript.split('\n');
+      let cur = [];
+      let len = 0;
+      for (const line of lines) {
+        if (len + line.length > 32000 && cur.length) {
+          blocks.push(cur.join('\n'));
+          cur = [];
+          len = 0;
+        }
+        cur.push(line);
+        len += line.length + 1;
+      }
+      if (cur.length) blocks.push(cur.join('\n'));
+
+      const partSummaries = [];
+      for (let i = 0; i < blocks.length; i++) {
+        this.onStatus(`Summarizing part ${i + 1} of ${blocks.length}…`);
+        const part = await this.chatCompletion([
+          {
+            role: 'system',
+            content: 'You are an expert executive meeting notetaker. Extract all key facts, decisions, owners, dates, numbers, and action items from this meeting segment faithfully. Do not invent anything.'
+          },
+          {
+            role: 'user',
+            content: `Part ${i + 1}/${blocks.length} of meeting "${title || 'Meeting'}":\n\n${blocks[i]}`
+          }
+        ], { model: FAST_MODEL, fallbackModel: SUMMARY_MODEL, maxTokens: 1500 });
+        partSummaries.push(`--- Part ${i + 1} ---\n${part.text}`);
+      }
+      sourceMaterial = partSummaries.join('\n\n');
+    }
+
+    const participantsLine = Array.isArray(participants) && participants.length
+      ? `Participants: ${participants.join(', ')}\n`
+      : '';
+    const notesBlock = (notes || '').trim()
+      ? `\nUser's live manual notes (incorporate emphasis & context without fabricating):\n"""\n${notes.trim()}\n"""\n`
+      : '';
+
+    const systemPrompt = [
+      'You are an executive meeting notetaker inside Voxa.',
+      'Produce a concise, accurate, structured summary grounded strictly in the transcript and user notes.',
+      'Write in the same primary language as the meeting.',
+      'Return ONLY valid JSON with this exact schema:',
+      '{',
+      '  "title": "Short descriptive meeting title (4-8 words)",',
+      '  "overview": "2-4 sentence executive overview of the meeting purpose and outcome.",',
+      '  "keyPoints": ["Concrete bullet point with specific names, numbers, or timestamps [MM:SS]"],',
+      '  "decisions": ["Clear decision made during the meeting (empty array if none)"],',
+      '  "actionItems": [{"owner": "Name or Unassigned", "task": "Specific next step", "due": "Date/timeframe or empty string"}]',
+      '}',
+      'Never invent facts, names, or action items that were not stated.'
+    ].join('\n');
+
+    const userPrompt = [
+      `Meeting title: ${title || 'Untitled Meeting'}`,
+      app ? `App: ${app}` : '',
+      participantsLine,
+      notesBlock,
+      'Transcript:',
+      sourceMaterial
+    ].filter(Boolean).join('\n');
+
+    const res = await this.chatCompletion([
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt }
+    ], { model: SUMMARY_MODEL, fallbackModel: FAST_MODEL, maxTokens: 2400 });
+
+    const parsed = extractJsonObject(res.text);
+    if (parsed && typeof parsed === 'object') {
+      return {
+        suggestedTitle: typeof parsed.title === 'string' ? parsed.title.trim() : '',
+        overview: String(parsed.overview || '').trim(),
+        keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints.map(x => String(x).trim()).filter(Boolean) : [],
+        decisions: Array.isArray(parsed.decisions) ? parsed.decisions.map(x => String(x).trim()).filter(Boolean) : [],
+        actionItems: Array.isArray(parsed.actionItems)
+          ? parsed.actionItems
+            .map(a => typeof a === 'string'
+              ? { owner: 'Unassigned', task: a.trim(), due: '', done: false }
+              : {
+                  owner: String(a?.owner || 'Unassigned').trim(),
+                  task: String(a?.task || '').trim(),
+                  due: String(a?.due || '').trim(),
+                  done: false
+                })
+            .filter(a => a.task)
+          : [],
+        generatedAt: Date.now(),
+        model: res.model
+      };
+    }
+
+    return {
+      suggestedTitle: '',
+      overview: res.text,
+      keyPoints: [],
+      decisions: [],
+      actionItems: [],
+      generatedAt: Date.now(),
+      model: res.model
+    };
+  }
+
+  /**
+   * Identify unnamed remote speakers (remote_1, remote_2, ...) from spoken introductions,
+   * direct address cues, and optional participant list. Only returns high-confidence matches.
+   */
+  async inferSpeakerNames({ segments, speakers, participants, notes }) {
+    const unnamed = Object.values(speakers || {}).filter(s => s.track === 'sys' && !s.customName && /^Speaker \d+$/i.test(s.name));
+    if (unnamed.length === 0 || !segments || segments.length < 2) return {};
+
+    // Build focused transcript excerpt (first 120 turns + any turns mentioning participant names)
+    const lines = [];
+    for (let i = 0; i < Math.min(segments.length, 140); i++) {
+      const seg = segments[i];
+      const sp = speakers[seg.speakerId];
+      lines.push(`[${seg.speakerId} (${sp?.name || seg.speakerId})] ${seg.text}`);
+    }
+
+    const prompt = [
+      'Identify the real first names (or full names) of unnamed remote speakers from explicit cues in this meeting transcript (self-introductions like "Hi, this is Sarah", direct handoffs like "Thanks John, over to you" followed by the next speaker, or matching the participant list).',
+      `Unnamed speaker IDs to consider: ${unnamed.map(u => `${u.id} (${u.name})`).join(', ')}`,
+      participants?.length ? `Known participants: ${participants.join(', ')}` : '',
+      notes?.trim() ? `User notes: ${notes.trim().slice(0, 600)}` : '',
+      'Rules:',
+      '- Return ONLY a JSON object mapping speakerId to name, e.g. {"remote_1": "Sarah"}.',
+      '- Omit any speakerId unless there is clear evidence. Never guess.',
+      '- Never rename "me".',
+      '',
+      'Transcript:',
+      lines.join('\n').slice(0, 16000)
+    ].filter(Boolean).join('\n');
+
+    try {
+      const res = await this.chatCompletion([
+        { role: 'system', content: 'Return ONLY a valid JSON object mapping speaker IDs to clearly evidenced real names.' },
+        { role: 'user', content: prompt }
+      ], { model: FAST_MODEL, fallbackModel: SUMMARY_MODEL, maxTokens: 400, temperature: 0.1 });
+
+      const obj = extractJsonObject(res.text);
+      return obj && typeof obj === 'object' ? obj : {};
+    } catch {
+      return {};
+    }
+  }
+
+  /**
+   * Grounded Q&A over a meeting's transcript, summary, and notes ("Ask this meeting").
+   */
+  async askMeeting({ question, title, notes, summary, segments, speakers, history }) {
+    const excerpts = retrieveRelevantExcerpts(question, segments, speakers, 36000);
+    const summaryText = summary?.overview
+      ? `Summary:\n${summary.overview}\nKey points: ${(summary.keyPoints || []).join('; ')}\nDecisions: ${(summary.decisions || []).join('; ')}\n`
+      : '';
+    const notesText = (notes || '').trim() ? `User manual notes:\n${notes.trim().slice(0, 4000)}\n` : '';
+
+    const systemMsg = [
+      `You are Voxa's meeting assistant answering questions about the meeting "${title || 'Untitled Meeting'}".`,
+      'Ground every claim strictly in the provided transcript, summary, and manual notes.',
+      'Cite timestamps like [04:18] when referring to specific statements in the transcript.',
+      'If the meeting did not cover the answer, state that plainly instead of guessing.',
+      'Be concise, direct, and easy to scan.'
+    ].join('\n');
+
+    const msgs = [
+      { role: 'system', content: systemMsg },
+      {
+        role: 'user',
+        content: `Meeting context:\n${summaryText}${notesText}\nTranscript:\n${excerpts || '(empty transcript)'}`
+      },
+      { role: 'assistant', content: 'Understood. I have reviewed the meeting context and will answer strictly from it with timestamp citations.' }
+    ];
+
+    // Include last 6 Q&A turns for multi-turn follow-ups
+    const recentQa = Array.isArray(history) ? history.slice(-6) : [];
+    for (const turn of recentQa) {
+      if (turn.q && turn.a) {
+        msgs.push({ role: 'user', content: turn.q });
+        msgs.push({ role: 'assistant', content: turn.a });
+      }
+    }
+    msgs.push({ role: 'user', content: question });
+
+    const res = await this.chatCompletion(msgs, {
+      model: SUMMARY_MODEL,
+      fallbackModel: FAST_MODEL,
+      maxTokens: 1600,
+      temperature: 0.2
+    });
+    return { answer: res.text, model: res.model };
+  }
+}
+
+module.exports = {
+  GroqMeetingClient,
+  WHISPER_MODEL,
+  SUMMARY_MODEL,
+  FAST_MODEL,
+  formatTimestamp,
+  formatTranscriptText,
+  isLikelyHallucination,
+  extractJsonObject,
+  retrieveRelevantExcerpts
+};

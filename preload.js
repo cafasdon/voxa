@@ -1,4 +1,4 @@
-const { ipcRenderer: ipc } = require('electron');
+const { ipcRenderer: ipc, clipboard } = require('electron');
 const inv = (c, ...a) => ipc.invoke(c, ...a);
 const handlers = new Map();
 ipc.on('proc', (_, id, ch, v) => { const h = handlers.get(id); if (!h) return; (h[ch] || []).forEach(f => { try { f(v); } catch (e) { console.error(e); } }); if (ch === 'exit') handlers.delete(id); });
@@ -30,3 +30,33 @@ const desktop = {
   install: { state: async () => 'installed', open: noop, request: noop }
 };
 window.claude = { use: async name => { if (name === 'desktop') return desktop; throw new Error('not available'); } };
+window.voxaMeetings = {
+  getState: () => inv('meetings.getState'),
+  syncConfig: (cfg, dict) => inv('meetings.syncConfig', cfg, dict),
+  listDevices: () => inv('meetings.listDevices'),
+  start: opts => inv('meetings.start', opts),
+  pause: () => inv('meetings.pause'),
+  resume: () => inv('meetings.resume'),
+  stop: () => inv('meetings.stop'),
+  dismissPrompt: key => inv('meetings.dismissPrompt', key),
+  keepRecording: () => inv('meetings.keepRecording'),
+  list: q => inv('meetings.list', q),
+  get: id => inv('meetings.get', id),
+  delete: id => inv('meetings.delete', id),
+  updateMeta: (id, patch) => inv('meetings.updateMeta', id, patch),
+  renameSpeaker: (id, spId, name) => inv('meetings.renameSpeaker', id, spId, name),
+  reassignSegment: (id, segId, targetSpId) => inv('meetings.reassignSegment', id, segId, targetSpId),
+  mergeSpeakers: (id, srcId, dstId) => inv('meetings.mergeSpeakers', id, srcId, dstId),
+  identifySpeakers: id => inv('meetings.identifySpeakers', id),
+  summarize: id => inv('meetings.summarize', id),
+  toggleAction: (id, idx, done) => inv('meetings.toggleAction', id, idx, done),
+  ask: (id, q) => inv('meetings.ask', id, q),
+  exportText: (id, mode) => inv('meetings.exportText', id, mode),
+  exportFile: id => inv('meetings.exportFile', id),
+  copyClipboard: text => { clipboard.writeText(String(text || '')); return true; },
+  onEvent: fn => {
+    const listener = (_, ev) => { try { fn(ev); } catch (e) { console.error(e); } };
+    ipc.on('meetings:event', listener);
+    return () => ipc.removeListener('meetings:event', listener);
+  }
+};

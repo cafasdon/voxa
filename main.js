@@ -1,15 +1,28 @@
 const { app, BrowserWindow, Tray, Menu, ipcMain, shell, nativeImage } = require('electron');
 const path = require('path'), fs = require('fs'), os = require('os'), cp = require('child_process');
+const { MeetingCoordinator } = require('./meetings/coordinator');
 if (!app.requestSingleInstanceLock()) { app.quit(); return; }
-let win, tray, quitting = false;
+let win, tray, meetings, quitting = false, quitFinalized = false;
 const procs = new Map(); let pid = 0;
 
 function show() { if (!win) return; win.show(); win.focus(); }
+function updateTrayMenu(meetingActive) {
+  if (!tray) return;
+  tray.setToolTip(meetingActive ? 'Voxa — Recording meeting' : 'Voxa — hold your talk key to dictate');
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: 'Open Voxa', click: show },
+    meetingActive
+      ? { label: 'Stop Meeting Recording', click: () => { meetings?.stopMeeting().catch(() => {}); } }
+      : { label: 'Start Meeting Recording', click: () => { show(); meetings?.startMeeting().catch(() => {}); } },
+    { type: 'separator' },
+    { label: 'Quit', click: () => { quitting = true; app.quit(); } }
+  ]));
+}
 app.on('second-instance', show);
 
 app.whenReady().then(() => {
   win = new BrowserWindow({
-    width: 1040, height: 720, minWidth: 380, minHeight: 560, title: 'Voxa', autoHideMenuBar: true,
+    width: 1120, height: 740, minWidth: 380, minHeight: 560, title: 'Voxa', autoHideMenuBar: true,
     show: !process.argv.includes('--hidden'),
     icon: path.join(__dirname, 'tray.png'),
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: false, nodeIntegration: false, sandbox: false }
@@ -18,15 +31,34 @@ app.whenReady().then(() => {
   win.loadFile(path.join(__dirname, 'index.html'));
   win.on('close', e => { if (!quitting) { e.preventDefault(); win.hide(); } });
   tray = new Tray(nativeImage.createFromPath(path.join(__dirname, 'tray.png')));
-  tray.setToolTip('Voxa — hold your talk key to dictate');
-  tray.setContextMenu(Menu.buildFromTemplate([
-    { label: 'Open Voxa', click: show },
-    { label: 'Quit', click: () => { quitting = true; app.quit(); } }
-  ]));
+  updateTrayMenu(false);
   tray.on('click', show);
+
+  meetings = new MeetingCoordinator({
+    getMainWindow: () => win,
+    showMainWindow: show,
+    onTrayUpdate: active => updateTrayMenu(active)
+  });
+  meetings.init();
 });
 
-app.on('before-quit', () => { quitting = true; for (const p of procs.values()) { try { p.kill(); } catch {} } });
+app.on('before-quit', e => {
+  quitting = true;
+  if (meetings?.hasActiveWork() && !quitFinalized) {
+    e.preventDefault();
+    quitFinalized = true;
+    meetings.stopForQuit(7000)
+      .catch(() => {})
+      .finally(() => {
+        try { meetings?.cleanup(); } catch {}
+        for (const p of procs.values()) { try { p.kill(); } catch {} }
+        app.quit();
+      });
+    return;
+  }
+  try { meetings?.cleanup(); } catch {}
+  for (const p of procs.values()) { try { p.kill(); } catch {} }
+});
 app.on('window-all-closed', () => {});
 
 const norm = p => p.replace(/^~/, os.homedir());
