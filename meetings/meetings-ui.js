@@ -37,6 +37,7 @@
     stoppingId: null,
     asking: false,
     identifying: false,
+    translating: false,
     summarizing: false,
     summaryError: null,
     askError: null,
@@ -591,11 +592,15 @@
       const reassignSel = speakerList.length > 1
         ? `<select class="mtg-seg-reassign" data-reassign-seg="${esc(seg.id)}" title="Reassign speaker" aria-label="Reassign speaker">${speakerList.map(s => `<option value="${esc(s.id)}"${s.id === seg.speakerId ? ' selected' : ''}>${esc(s.name)}</option>`).join('')}</select>`
         : '';
+      const trBadge = seg.translatedTo
+        ? `<span class="mtg-seg-tr" title="${esc(seg.originalText ? `Original (${String(seg.translatedFrom || 'auto').toUpperCase()}): ${seg.originalText}` : 'Translated')}">${esc(String(seg.translatedFrom || 'auto').toUpperCase())} → ${esc(String(seg.translatedTo).toUpperCase())}</span>`
+        : '';
       return `
         <div class="mtg-seg" data-seg-id="${esc(seg.id)}" data-seg-sec="${startSec}">
           <div class="mtg-seg-head">
             <button type="button" class="mtg-seg-sp" data-sp-rename="${esc(seg.speakerId)}" style="color:${safeColor(sp.color)}" title="Click to rename speaker">${esc(sp.name)}</button>
             <span class="mtg-seg-time">${fmtTime(startSec)}</span>
+            ${trBadge}
             ${reassignSel}
           </div>
           <p class="mtg-seg-txt">${esc(seg.text)}</p>
@@ -784,6 +789,7 @@
       meetingHideFromShare: true,
       meetingBleedSuppress: true,
       meetingAutoSummarize: true,
+      meetingOutputLang: 'auto',
       meetingRenderDevice: ''
     };
     for (const [k, v] of Object.entries(defaults)) {
@@ -802,6 +808,7 @@
     syncVal('#mtgDetect', 'meetingDetect');
     syncVal('#mtgMeName', 'meetingMeName');
     syncVal('#mtgRenderSel', 'meetingRenderDevice');
+    syncVal('#mtgOutLang', 'meetingOutputLang');
     syncChk('#mtgFloat', 'meetingFloat');
     syncChk('#mtgHideShare', 'meetingHideFromShare');
     syncChk('#mtgBleed', 'meetingBleedSuppress');
@@ -831,6 +838,7 @@
       bindVal('#mtgDetect', 'meetingDetect');
       bindVal('#mtgMeName', 'meetingMeName');
       bindVal('#mtgRenderSel', 'meetingRenderDevice');
+      bindVal('#mtgOutLang', 'meetingOutputLang');
       bindChk('#mtgFloat', 'meetingFloat');
       bindChk('#mtgHideShare', 'meetingHideFromShare');
       bindChk('#mtgBleed', 'meetingBleedSuppress');
@@ -1329,6 +1337,37 @@
       }
     };
 
+    // Unify / translate transcript into one language button
+    const trBtn = $('#mtgTranslateBtn');
+    if (trBtn) {
+      trBtn.onclick = async e => {
+        if (!state.meeting || state.translating) return;
+        const targetId = state.meeting.id;
+        state.translating = true;
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        btn.textContent = 'Translating…';
+        try {
+          const cfg = window.__voxaBridge?.getState()?.cfg || {};
+          const explicit = cfg.meetingOutputLang && cfg.meetingOutputLang !== 'original' ? cfg.meetingOutputLang : 'auto';
+          const res = await api.unifyLanguage(targetId, explicit);
+          if (res?.meeting && state.selectedId === targetId) {
+            state.meeting = res.meeting;
+            renderDetailShell();
+          }
+          setStatus(res?.translatedCount > 0
+            ? `Unified ${res.translatedCount} line${res.translatedCount === 1 ? '' : 's'} into ${String(res.targetLang || '').toUpperCase()}.`
+            : 'Transcript is already in a single language.');
+        } catch (err) {
+          setStatus('Translation failed: ' + cleanErr(err), true);
+        } finally {
+          state.translating = false;
+          btn.disabled = false;
+          btn.textContent = '🌐 Unify Language';
+        }
+      };
+    }
+
     // AI Identify Speakers button
     $('#mtgIdSpeakersBtn').onclick = async e => {
       if (!state.meeting || state.identifying) return;
@@ -1524,7 +1563,11 @@
       if (ev.type === 'meeting_updated') {
         if (state.meeting && ev.meeting && state.meeting.id === ev.meeting.id) {
           const prev = state.meeting;
-          const sameTranscript = (prev.segments?.length || 0) === (ev.meeting.segments?.length || 0) &&
+          const prevSegs = prev.segments || [];
+          const nextSegs = ev.meeting.segments || [];
+          const sameSegs = prevSegs.length === nextSegs.length &&
+            prevSegs.every((s, i) => s.id === nextSegs[i].id && s.text === nextSegs[i].text && s.speakerId === nextSegs[i].speakerId && s.translatedTo === nextSegs[i].translatedTo);
+          const sameTranscript = sameSegs &&
             JSON.stringify(prev.speakers || {}) === JSON.stringify(ev.meeting.speakers || {});
           state.meeting = ev.meeting;
           if (sameTranscript) {

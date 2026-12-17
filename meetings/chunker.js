@@ -22,13 +22,13 @@ class TrackVadState {
   constructor(track, opts = {}) {
     this.track = track;
     this.minSpeechSec = opts.minSpeechSec ?? 0.55;
-    this.shortChunkHangoverFrames = Math.round((opts.shortChunkHangoverMs ?? 3200) / 20);
-    this.silenceHangoverFrames = Math.round((opts.silenceHangoverMs ?? 900) / 20);
-    this.coalesceTargetSec = opts.coalesceTargetSec ?? 8.0;
-    this.softMaxSec = opts.softMaxSec ?? 18;
-    this.softPauseFrames = Math.round((opts.softPauseMs ?? 280) / 20);
-    this.hardMaxSec = opts.hardMaxSec ?? 26;
-    this.overlapFrames = Math.round((opts.overlapMs ?? 500) / 20);
+    this.shortChunkHangoverFrames = Math.round((opts.shortChunkHangoverMs ?? 1500) / 20);
+    this.silenceHangoverFrames = Math.round((opts.silenceHangoverMs ?? 650) / 20);
+    this.coalesceTargetSec = opts.coalesceTargetSec ?? 7.0;
+    this.softMaxSec = opts.softMaxSec ?? 8.5;
+    this.softPauseFrames = Math.round((opts.softPauseMs ?? 200) / 20);
+    this.hardMaxSec = opts.hardMaxSec ?? 12.0;
+    this.overlapFrames = Math.round((opts.overlapMs ?? 350) / 20);
     this.preRollMax = Math.round((opts.preRollMs ?? 300) / 20);
     this.baseThreshold = track === 'sys' ? (opts.sysThreshold ?? 0.008) : (opts.micThreshold ?? 0.012);
     this.reset();

@@ -26,6 +26,143 @@ const HALLUCINATION_PATTERNS = [
   /^legendas?\b/i
 ];
 
+const LANG_NAMES = {
+  en: 'English',
+  pt: 'Portuguese',
+  es: 'Spanish',
+  fr: 'French',
+  de: 'German',
+  it: 'Italian',
+  nl: 'Dutch',
+  ja: 'Japanese',
+  ko: 'Korean',
+  zh: 'Chinese',
+  ru: 'Russian',
+  pl: 'Polish',
+  ar: 'Arabic',
+  hi: 'Hindi',
+  tr: 'Turkish',
+  sv: 'Swedish'
+};
+
+const LANG_ALIASES = {
+  english: 'en', en: 'en', 'en-us': 'en', 'en-gb': 'en',
+  portuguese: 'pt', portugues: 'pt', pt: 'pt', 'pt-br': 'pt', 'pt-pt': 'pt',
+  spanish: 'es', espanol: 'es', es: 'es',
+  french: 'fr', francais: 'fr', fr: 'fr',
+  german: 'de', deutsch: 'de', de: 'de',
+  italian: 'it', italiano: 'it', it: 'it',
+  dutch: 'nl', nederlands: 'nl', nl: 'nl',
+  japanese: 'ja', ja: 'ja',
+  korean: 'ko', ko: 'ko',
+  chinese: 'zh', mandarin: 'zh', zh: 'zh',
+  russian: 'ru', ru: 'ru',
+  polish: 'pl', pl: 'pl',
+  arabic: 'ar', ar: 'ar',
+  hindi: 'hi', hi: 'hi',
+  turkish: 'tr', tr: 'tr',
+  swedish: 'sv', sv: 'sv'
+};
+
+// High-precision function-word signatures for lexical language detection & mixed-language checks
+const LANG_STOPWORDS = {
+  en: new Set(['the', 'and', 'that', 'with', 'this', 'from', 'have', 'they', 'would', 'should', 'could', 'which', 'their', 'about', 'because', 'there', 'where', 'what', 'when', 'your', 'just', 'into']),
+  pt: new Set(['você', 'voce', 'não', 'nao', 'também', 'tambem', 'então', 'entao', 'isso', 'aqui', 'porque', 'quando', 'muito', 'mais', 'para', 'pelo', 'pela', 'esse', 'essa', 'estou', 'gente', 'vídeo', 'video', 'sempre', 'hoje', 'agora', 'sobre', 'ainda', 'depois']),
+  de: new Set(['nicht', 'während', 'wahrend', 'konnte', 'seiner', 'seine', 'wird', 'worden', 'zusätzlich', 'sofern', 'dadurch', 'dieses', 'warum', 'etwas', 'möglich', 'sicher', 'aber', 'oder', 'auch', 'noch', 'schon', 'durch', 'gegen', 'lassen', 'haben', 'sind']),
+  es: new Set(['también', 'tambien', 'entonces', 'están', 'estan', 'pero', 'porque', 'cuando', 'donde', 'como', 'este', 'esta', 'nosotros', 'ustedes', 'ahora', 'siempre', 'muy', 'todo', 'todos', 'hace', 'puede']),
+  fr: new Set(['mais', 'avec', 'dans', 'cette', 'aussi', 'pourquoi', 'quand', 'très', 'tres', 'nous', 'vous', 'sont', 'être', 'etre', 'avoir', 'pour', 'tout', 'tous', 'comme', 'donc', 'alors']),
+  it: new Set(['anche', 'perché', 'perche', 'quando', 'questo', 'questa', 'sono', 'essere', 'molto', 'sempre', 'tutto', 'tutti', 'dopo', 'prima', 'quindi', 'allora', 'nella', 'della'])
+};
+
+function normalizeLangCode(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s || s === 'auto' || s === 'original') return '';
+  if (LANG_ALIASES[s]) return LANG_ALIASES[s];
+  const base = s.split(/[-_]/)[0];
+  if (LANG_ALIASES[base]) return LANG_ALIASES[base];
+  return /^[a-z]{2}$/.test(base) ? base : '';
+}
+
+function getLangName(code) {
+  const norm = normalizeLangCode(code);
+  return LANG_NAMES[norm] || (norm ? norm.toUpperCase() : 'English');
+}
+
+function guessTextLanguage(text) {
+  const words = String(text || '').toLowerCase().match(/[\p{L}]+/gu) || [];
+  if (words.length < 3) return '';
+  let bestLang = '';
+  let bestScore = 0;
+  for (const [lang, set] of Object.entries(LANG_STOPWORDS)) {
+    let score = 0;
+    for (const w of words) {
+      if (set.has(w)) score++;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestLang = lang;
+    }
+  }
+  return bestScore >= 2 ? bestLang : '';
+}
+
+function hasMixedLanguageMarkers(text, targetLang) {
+  const target = normalizeLangCode(targetLang);
+  if (!target) return false;
+  const words = String(text || '').toLowerCase().match(/[\p{L}]+/gu) || [];
+  if (words.length < 3) return false;
+  const targetSet = LANG_STOPWORDS[target] || new Set();
+  for (const [lang, set] of Object.entries(LANG_STOPWORDS)) {
+    if (lang === target) continue;
+    let foreignHits = 0;
+    for (const w of words) {
+      if (set.has(w) && !targetSet.has(w)) foreignHits++;
+    }
+    if (foreignHits >= 2) return true;
+  }
+  return false;
+}
+
+function detectDominantLanguage(segments, fallbackLang = 'en') {
+  const counts = {};
+  for (const seg of segments || []) {
+    const text = String(seg.originalText || seg.text || '');
+    const wordCount = (text.trim().match(/\S+/g) || []).length;
+    if (!wordCount) continue;
+    const lang = normalizeLangCode(seg.sourceLanguage || seg.language) || guessTextLanguage(text);
+    if (!lang) continue;
+    counts[lang] = (counts[lang] || 0) + wordCount;
+  }
+  let best = '';
+  let bestCount = 0;
+  for (const [lang, cnt] of Object.entries(counts)) {
+    if (cnt > bestCount) {
+      bestCount = cnt;
+      best = lang;
+    }
+  }
+  return best || normalizeLangCode(fallbackLang) || 'en';
+}
+
+/**
+ * Collapse degenerate Whisper repetition loops (e.g. "of the sound of the sound of the sound...")
+ * without deleting genuine surrounding speech.
+ */
+function cleanWhisperRepetitions(text) {
+  let out = String(text || '').trim();
+  if (!out) return '';
+  // Collapse 2-6 word phrases repeated 3+ times consecutively
+  const phraseRe = /([\p{L}\p{N}']+(?:[\s,]+[\p{L}\p{N}']+){1,5})(?:[\s,.;:!?]+\1){2,}/giu;
+  // Collapse single word repeated 4+ times consecutively
+  const wordRe = /\b([\p{L}\p{N}']{2,})(?:[\s,.;:!?]+\1){3,}\b/giu;
+  for (let pass = 0; pass < 2; pass++) {
+    const next = out.replace(phraseRe, '$1').replace(wordRe, '$1');
+    if (next === out) break;
+    out = next;
+  }
+  return out.replace(/\s+/g, ' ').trim();
+}
+
 function redactSecrets(s) {
   return String(s || '')
     .replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]')
@@ -448,14 +585,14 @@ class GroqMeetingClient {
             .map(s => ({
               start: Math.max(0, Number(s.start) || 0),
               end: Math.max(0, Number(s.end) || billedSecs),
-              text: String(s.text || '').trim(),
+              text: cleanWhisperRepetitions(s.text),
               no_speech_prob: s.no_speech_prob,
               avg_logprob: s.avg_logprob
             }))
             .filter(s => s.text.length > 0);
 
           return {
-            language: data.language || lang || 'auto',
+            language: normalizeLangCode(data.language) || normalizeLangCode(lang) || '',
             duration: billedSecs,
             segments: cleanSegs
           };
@@ -642,10 +779,70 @@ class GroqMeetingClient {
   }
 
   /**
+   * Translate transcript segments (including embedded foreign words / code-switching)
+   * into a single target language using Groq fast model. Fails closed outside Groq engine.
+   */
+  async translateSegments({ segments, targetLang }) {
+    this._requireKey();
+    const targetCode = normalizeLangCode(targetLang);
+    if (!targetCode || !Array.isArray(segments) || segments.length === 0) {
+      return { translations: {}, targetLang: targetCode, model: FAST_MODEL };
+    }
+    const targetName = getLangName(targetCode);
+    const translations = {};
+    let usedModel = FAST_MODEL;
+
+    // Batch up to 24 segments per request so long meetings never exceed token limits
+    const BATCH = 24;
+    for (let i = 0; i < segments.length; i += BATCH) {
+      const slice = segments.slice(i, i + BATCH);
+      const payload = {};
+      for (const s of slice) {
+        const src = String(s.originalText || s.text || '').trim();
+        if (s.id && src) payload[s.id] = src;
+      }
+      if (Object.keys(payload).length === 0) continue;
+
+      const systemPrompt = [
+        `You are a precise real-time meeting translator inside Voxa.`,
+        `Translate every value in the input JSON object cleanly and naturally into ${targetName}.`,
+        `Rules:`,
+        `- Translate BOTH full foreign sentences AND embedded foreign words/phrases (code-switching or mixed-language transcription errors) so the final text is 100% natural ${targetName}.`,
+        `- Preserve proper nouns, brand/product names, people's names, numbers, and acronyms accurately.`,
+        `- If a value is already completely in clean ${targetName}, return it unchanged without paraphrasing.`,
+        `- Do not add commentary, speaker labels, or extra keys.`,
+        `- Return ONLY a valid JSON object mapping each exact input ID to its ${targetName} string.`
+      ].join('\n');
+
+      const res = await this.chatCompletion([
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: JSON.stringify(payload) }
+      ], {
+        model: FAST_MODEL,
+        fallbackModel: SUMMARY_MODEL,
+        temperature: 0.1,
+        reasoningEffort: 'low',
+        maxTokens: 2800
+      });
+      usedModel = res.model || usedModel;
+      const parsed = extractJsonObject(res.text);
+      if (parsed && typeof parsed === 'object') {
+        for (const id of Object.keys(payload)) {
+          if (typeof parsed[id] === 'string' && parsed[id].trim()) {
+            translations[id] = parsed[id].trim();
+          }
+        }
+      }
+    }
+
+    return { translations, targetLang: targetCode, model: usedModel };
+  }
+
+  /**
    * Generate structured meeting summary (Overview, Key Points, Decisions, Action Items).
    * Automatically runs hierarchical map-reduce when transcripts exceed ~44k chars (2+ hour meetings).
    */
-  async generateSummary({ title, app, createdAt, participants, notes, segments, speakers }) {
+  async generateSummary({ title, app, createdAt, durationSec, participants, notes, segments, speakers, outputLanguage }) {
     const transcript = formatTranscriptText(segments, speakers);
     if (!transcript.trim() && !(notes || '').trim()) {
       return {
@@ -659,6 +856,25 @@ class GroqMeetingClient {
     }
 
     const meetingDate = formatMeetingDate(createdAt);
+    const targetCode = normalizeLangCode(outputLanguage) || detectDominantLanguage(segments);
+    const targetName = getLangName(targetCode);
+
+    // Summarize all active speakers + time ranges so the LLM never drops later speakers or topic shifts
+    const speakerStats = new Map();
+    for (const seg of segments || []) {
+      const sp = speakers?.[seg.speakerId];
+      const name = sp ? sp.name : (seg.speakerId === 'me' ? 'Me' : seg.speakerId);
+      const cur = speakerStats.get(name) || { count: 0, first: seg.startSec || 0, last: seg.endSec || seg.startSec || 0 };
+      cur.count++;
+      cur.first = Math.min(cur.first, seg.startSec || 0);
+      cur.last = Math.max(cur.last, seg.endSec || seg.startSec || 0);
+      speakerStats.set(name, cur);
+    }
+    const speakerRoster = [...speakerStats.entries()]
+      .map(([name, st]) => `${name} (${st.count} turn${st.count === 1 ? '' : 's'}, ${formatTimestamp(st.first)}–${formatTimestamp(st.last)})`)
+      .join('; ');
+    const lastSegSec = (segments || []).reduce((mx, s) => Math.max(mx, Number(s.endSec) || Number(s.startSec) || 0), 0);
+    const spanLabel = formatTimestamp(Math.max(Number(durationSec) || 0, lastSegSec));
 
     let sourceMaterial = transcript;
     if (transcript.length > 44000) {
@@ -684,20 +900,20 @@ class GroqMeetingClient {
         const part = await this.chatCompletion([
           {
             role: 'system',
-            content: 'You are an expert executive meeting notetaker. Extract all key facts, decisions, owners, dates, numbers, and action items from this meeting segment faithfully. Do not invent anything. Keep spoken dates relative or anchored to the provided meeting date; never invent a past year.'
+            content: `You are an expert executive meeting notetaker. Extract all key facts, speakers, topics, decisions, owners, dates, numbers, and action items from this meeting segment faithfully in ${targetName}. Cover EVERY speaker and EVERY topic in the segment. Do not invent anything. Keep spoken dates relative or anchored to the provided meeting date; never invent a past year.`
           },
           {
             role: 'user',
             content: `Part ${i + 1}/${blocks.length} of meeting "${title || 'Meeting'}" (Date: ${meetingDate}):\n\n${blocks[i]}`
           }
-        ], { model: FAST_MODEL, fallbackModel: SUMMARY_MODEL, maxTokens: 1500 });
+        ], { model: FAST_MODEL, fallbackModel: SUMMARY_MODEL, maxTokens: 1800 });
         partSummaries.push(`--- Part ${i + 1} ---\n${part.text}`);
       }
       sourceMaterial = partSummaries.join('\n\n');
     }
 
     const participantsLine = Array.isArray(participants) && participants.length
-      ? `Participants: ${participants.join(', ')}\n`
+      ? `Participants: ${participants.join(', ')}`
       : '';
     const notesBlock = (notes || '').trim()
       ? `\nUser's live manual notes (incorporate emphasis & context without fabricating):\n"""\n${notes.trim()}\n"""\n`
@@ -705,12 +921,16 @@ class GroqMeetingClient {
 
     const systemPrompt = [
       'You are an executive meeting notetaker inside Voxa.',
-      'Produce a concise, accurate, structured summary grounded strictly in the transcript and user notes.',
-      'Write in the same primary language as the meeting.',
+      'Produce an accurate, structured summary grounded strictly in the transcript and user notes.',
+      'CRITICAL COVERAGE RULES:',
+      '- Read and cover the ENTIRE transcript chronologically from the first timestamp to the very last timestamp.',
+      '- Include ALL speakers and ALL distinct topics or segments discussed — NEVER stop after the first speaker or opening topic, even if the subject or spoken language changes partway through.',
+      '- Your keyPoints MUST span the beginning, middle, and end of the recording with [MM:SS] timestamps.',
+      `- Write the ENTIRE JSON output (title, overview, keyPoints, decisions, actionItems) in ${targetName}, cleanly translating any passages spoken in other languages.`,
       'Return ONLY valid JSON with this exact schema:',
       '{',
       '  "title": "Short descriptive meeting title (4-8 words)",',
-      '  "overview": "2-4 sentence executive overview of the meeting purpose and outcome.",',
+      '  "overview": "2-4 sentence executive overview covering ALL major topics and speakers across the full recording.",',
       '  "keyPoints": ["Concrete bullet point with specific names, numbers, or timestamps [MM:SS]"],',
       '  "decisions": ["Clear decision made during the meeting (empty array if none)"],',
       '  "actionItems": [{"owner": "Name or Unassigned", "task": "Specific next step", "due": "Date/timeframe or empty string"}]',
@@ -722,17 +942,19 @@ class GroqMeetingClient {
     const userPrompt = [
       `Meeting title: ${title || 'Untitled Meeting'}`,
       `Date: ${meetingDate}`,
+      `Duration: ${spanLabel}`,
       app ? `App: ${app}` : '',
+      speakerRoster ? `Speakers across recording: ${speakerRoster}` : '',
       participantsLine,
       notesBlock,
-      'Transcript:',
+      'Full Transcript (cover from start to end):',
       sourceMaterial
     ].filter(Boolean).join('\n');
 
     const res = await this.chatCompletion([
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt }
-    ], { model: SUMMARY_MODEL, fallbackModel: FAST_MODEL, maxTokens: 2400 });
+    ], { model: SUMMARY_MODEL, fallbackModel: FAST_MODEL, reasoningEffort: 'medium', maxTokens: 3200 });
 
     const parsed = extractJsonObject(res.text);
     if (parsed && typeof parsed === 'object') {
@@ -821,18 +1043,22 @@ class GroqMeetingClient {
   /**
    * Grounded Q&A over a meeting's transcript, summary, and notes ("Ask this meeting").
    */
-  async askMeeting({ question, title, notes, summary, segments, speakers, history }) {
+  async askMeeting({ question, title, notes, summary, segments, speakers, history, outputLanguage }) {
     const excerpts = retrieveRelevantExcerpts(question, segments, speakers, 36000);
     const summaryText = summary?.overview
       ? `Summary:\n${summary.overview}\nKey points: ${(summary.keyPoints || []).join('; ')}\nDecisions: ${(summary.decisions || []).join('; ')}\n`
       : '';
     const notesText = (notes || '').trim() ? `User manual notes:\n${notes.trim().slice(0, 4000)}\n` : '';
+    const langHint = normalizeLangCode(outputLanguage)
+      ? `Reply in ${getLangName(outputLanguage)} unless the user explicitly asks in another language.`
+      : 'Reply in the same language as the user question.';
 
     const systemMsg = [
       `You are Voxa's meeting assistant answering questions about the meeting "${title || 'Untitled Meeting'}".`,
       'Ground every claim strictly in the provided transcript, summary, and manual notes.',
       'Cite timestamps like [04:18] when referring to specific statements in the transcript.',
       'If the meeting did not cover the answer, state that plainly instead of guessing.',
+      langHint,
       'Be concise, direct, and easy to scan.'
     ].join('\n');
 
@@ -870,6 +1096,13 @@ module.exports = {
   WHISPER_MODEL,
   SUMMARY_MODEL,
   FAST_MODEL,
+  LANG_NAMES,
+  normalizeLangCode,
+  getLangName,
+  guessTextLanguage,
+  hasMixedLanguageMarkers,
+  detectDominantLanguage,
+  cleanWhisperRepetitions,
   formatTimestamp,
   formatTranscriptText,
   isLikelyHallucination,

@@ -236,6 +236,7 @@ main{padding:clamp(20px,3vw,40px);max-width:1040px;width:100%}
                   <span class="mute small" id="mtgSegCount" style="font-size:12px"></span>
                 </div>
                 <div class="mtg-pane-acts">
+                  <button type="button" class="mtg-btn sm" id="mtgTranslateBtn" title="Translate mixed-language transcript into one language (uses Meeting language setting)">🌐 Unify Language</button>
                   <button type="button" class="mtg-btn sm" id="mtgIdSpeakersBtn" title="Identify speaker names from spoken introductions and participant list">✨ Identify Speakers</button>
                   <input class="mtg-tr-filter" id="mtgTrFilter" aria-label="Filter transcript lines" placeholder="Filter lines…">
                 </div>
@@ -379,6 +380,15 @@ code{font-size:13px;background:var(--plane);padding:2px 6px;border-radius:6px;ov
     </select></label>
     <label class="f">Your name in transcripts<small>Label used for your microphone track.</small><input id="mtgMeName" placeholder="Me"></label>
     <label class="f">System audio loopback<small>Speaker/headset output captured for remote callers. Auto captures both Multimedia and Communications defaults.</small><select id="mtgRenderSel"><option value="">System default (Auto Multimedia + Comm)</option></select></label>
+    <label class="f">Meeting language<small>Unify mixed-language transcripts and summaries into a single language when using Groq.</small><select id="mtgOutLang">
+      <option value="auto">Single language (Auto-detect dominant)</option>
+      <option value="en">English (translate all turns)</option>
+      <option value="pt">Portuguese (translate all turns)</option>
+      <option value="es">Spanish (translate all turns)</option>
+      <option value="fr">French (translate all turns)</option>
+      <option value="de">German (translate all turns)</option>
+      <option value="original">Keep original (allow mixed languages)</option>
+    </select></label>
     <div>
       <label class="tog"><input type="checkbox" id="mtgFloat">Show floating meeting indicator while recording</label>
       <label class="tog"><input type="checkbox" id="mtgHideShare">Hide floating indicator from screen shares</label>

@@ -48,6 +48,7 @@ window.voxaMeetings = {
   reassignSegment: (id, segId, targetSpId) => inv('meetings.reassignSegment', id, segId, targetSpId),
   mergeSpeakers: (id, srcId, dstId) => inv('meetings.mergeSpeakers', id, srcId, dstId),
   identifySpeakers: id => inv('meetings.identifySpeakers', id),
+  unifyLanguage: (id, lang) => inv('meetings.unifyLanguage', id, lang),
   summarize: id => inv('meetings.summarize', id),
   toggleAction: (id, idx, done) => inv('meetings.toggleAction', id, idx, done),
   ask: (id, q) => inv('meetings.ask', id, q),

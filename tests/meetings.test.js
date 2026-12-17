@@ -1086,3 +1086,185 @@ test('Final review regressions: UI config sync, 2-click delete, stopped error la
     await fs.promises.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+/* ---------- 11. Live-latency, Whisper hygiene, single-language translation, and multi-speaker summary tests ---------- */
+
+test('Live latency, repetition cleanup, overlap trim, single-language translation, and full multi-speaker summary', async () => {
+  const {
+    normalizeLangCode,
+    detectDominantLanguage,
+    hasMixedLanguageMarkers,
+    cleanWhisperRepetitions
+  } = require('../meetings/groq-client');
+
+  // 1. Snappy continuous speech chunking (<= 12.5s cap) & fast 1.5s short-reply flush
+  const fastChunker = new DualTrackChunker({ bleedSuppression: false });
+  const fastChunks = [];
+  fastChunker.on('chunk', c => fastChunks.push(c));
+  const v2s = synthVoice(2.0, { f0: 130, amp: 0.35 });
+  const sil17 = new Int16Array(Math.round(1.7 * SAMPLE_RATE));
+  const feedPair = (m, s) => {
+    for (let i = 0; i + FRAME_SAMPLES <= m.length; i += FRAME_SAMPLES) {
+      fastChunker.pushFrame(m.subarray(i, i + FRAME_SAMPLES), s.subarray(i, i + FRAME_SAMPLES));
+    }
+  };
+  feedPair(v2s, new Int16Array(v2s.length));
+  feedPair(sil17, sil17);
+  assert.equal(fastChunks.length, 1, 'Short 2s standalone reply must flush within 1.7s of silence');
+
+  const cont30s = synthVoice(30.0, { f0: 195, amp: 0.35 });
+  feedPair(new Int16Array(cont30s.length), cont30s);
+  fastChunker.flush();
+  const sysCont = fastChunks.filter(c => c.track === 'sys');
+  assert.ok(sysCont.length >= 3, `Expected 30s continuous speech to split into >=3 snappy chunks, got ${sysCont.length}`);
+  for (const c of sysCont) {
+    assert.ok(c.durationSec <= 12.5, `Continuous chunk should emit within 12.5s for live feel, got ${c.durationSec.toFixed(2)}s`);
+  }
+
+  // 2. Whisper repetition loop cleanup
+  assert.equal(
+    cleanWhisperRepetitions('ChatGPT analyzed the sound of the sound of the sound of the sound of the sound.'),
+    'ChatGPT analyzed the sound of the sound.'
+  );
+  assert.equal(cleanWhisperRepetitions('Yes yes yes yes yes okay'), 'Yes okay');
+  assert.equal(cleanWhisperRepetitions('Wait, that that works fine.'), 'Wait, that that works fine.');
+
+  // 3. Language normalization, dominant language by total words, and mixed-language detection
+  assert.equal(normalizeLangCode('Portuguese'), 'pt');
+  assert.equal(normalizeLangCode('pt-BR'), 'pt');
+  const mixedSegs = [
+    { id: 's1', text: 'Fala gente, esse vídeo aqui é um guia para o sistema de membros do canal.' },
+    { id: 's2', text: 'In Stanley Kubrick A Space Odyssey, während der Sitzung konnte nicht verstehen warum.' },
+    { id: 's3', text: 'Although you took very thorough precautions in the pod against my hearing you, I could see your lips move and we should trace every frame because that makes the demo clear.' }
+  ];
+  assert.equal(detectDominantLanguage(mixedSegs), 'en', 'Dominant language must reflect majority word count across all segments, not just first speaker');
+  assert.equal(hasMixedLanguageMarkers(mixedSegs[1].text, 'en'), true, 'Must flag German words mixed inside an English sentence');
+  assert.equal(hasMixedLanguageMarkers(mixedSegs[2].text, 'en'), false, 'Clean English must not trigger false mixed-language detection');
+
+  // 4. Coordinator prompt hygiene (no prior transcript sentences), overlap prefix trim, translation, privacy fail-closed, and full summary prompt
+  const Module = require('module');
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'voxa-lang-test-'));
+  const origLoad = Module._load;
+  Module._load = function (req) {
+    if (req === 'electron') {
+      return {
+        ipcMain: { handle() {}, on() {}, removeListener() {} },
+        dialog: { showSaveDialog: async () => ({ canceled: true }) },
+        BrowserWindow: class { destroy() {} isDestroyed() { return false; } },
+        screen: { getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }) }
+      };
+    }
+    return origLoad.apply(this, arguments);
+  };
+  try {
+    delete require.cache[require.resolve('../meetings/coordinator')];
+    const { MeetingCoordinator, trimOverlapPrefix } = require('../meetings/coordinator');
+
+    assert.equal(
+      trimOverlapPrefix('refuses to let Dave the astronaut', 'the astronaut on board'),
+      'on board'
+    );
+    assert.equal(trimOverlapPrefix('hello there friend', 'completely new sentence'), 'completely new sentence');
+
+    const coord = new MeetingCoordinator({ voxaDir: tmpDir, meetingsDir: path.join(tmpDir, 'meetings') });
+    coord.dict = [{ from: 'voxa', to: 'Voxa' }];
+    const promptStr = coord._buildWhisperPrompt({
+      participants: ['Alice'],
+      segments: [{ text: 'Hat die Zollverwaltung zusätzlich Sogenannt' }]
+    });
+    assert.equal(promptStr, 'Voxa, Alice', 'Whisper prompt must contain glossary/participants only and never prior transcript sentences');
+
+    // Mock Groq client for translation & summary prompt verification
+    const capturedChatBodies = [];
+    coord.cfg.engine = 'groq';
+    coord.cfg.groqKey = 'gsk_testkey_12345678901234567890';
+    coord.cfg.meetingOutputLang = 'en';
+    coord.groq.fetchImpl = async (url, init) => {
+      const body = JSON.parse(init.body);
+      capturedChatBodies.push(body);
+      const userContent = body.messages[body.messages.length - 1].content;
+      if (userContent.startsWith('{')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () => JSON.stringify({
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  s1: 'Hey folks, this video is a guide to the channel membership system.',
+                  s2: 'In Stanley Kubrick A Space Odyssey, during the scene he could not understand why.'
+                })
+              }
+            }]
+          })
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () => JSON.stringify({
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                title: 'Membership Guide and AI Lip Reading',
+                overview: 'Covers both channel memberships and AI lip reading across all speakers.',
+                keyPoints: ['Membership guide [00:13]', 'AI lip reading [02:14]'],
+                decisions: [],
+                actionItems: []
+              })
+            }
+          }]
+        })
+      };
+    };
+
+    const id = createMeetingId(new Date('2026-12-17T13:10:00Z'));
+    await coord.store.saveMeeting({
+      id,
+      title: 'Mixed Test',
+      createdAt: Date.now(),
+      durationSec: 200,
+      status: 'ready',
+      participants: [],
+      notes: '',
+      speakers: {
+        me: { id: 'me', name: 'Me', track: 'mic', segmentCount: 0 },
+        remote_1: { id: 'remote_1', name: 'Speaker 1', track: 'sys', segmentCount: 1 },
+        remote_2: { id: 'remote_2', name: 'Speaker 2', track: 'sys', segmentCount: 2 }
+      },
+      segments: [
+        { id: 's1', speakerId: 'remote_1', track: 'sys', startSec: 13, endSec: 40, text: mixedSegs[0].text, language: 'pt', sourceLanguage: 'pt' },
+        { id: 's2', speakerId: 'remote_2', track: 'sys', startSec: 134, endSec: 160, text: mixedSegs[1].text, language: 'en', sourceLanguage: 'en' },
+        { id: 's3', speakerId: 'remote_2', track: 'sys', startSec: 185, endSec: 200, text: mixedSegs[2].text, language: 'en', sourceLanguage: 'en' }
+      ],
+      qa: []
+    });
+
+    const unified = await coord.unifyMeetingLanguage(id, 'en');
+    assert.equal(unified.targetLang, 'en');
+    assert.equal(unified.translatedCount, 2, 'Must translate both Portuguese turn and mixed German-English turn, skipping clean English');
+    assert.equal(unified.meeting.segments[0].originalText, mixedSegs[0].text);
+    assert.equal(unified.meeting.segments[0].translatedTo, 'en');
+    assert.equal(unified.meeting.segments[2].originalText, undefined, 'Clean target-language turn must not be altered');
+
+    // Summary prompt must include speaker roster across all speakers + full-coverage rule + target language
+    const summarized = await coord.generateSummary(id);
+    assert.ok(summarized.summary.keyPoints.length === 2);
+    const sumCall = capturedChatBodies[capturedChatBodies.length - 1];
+    assert.match(sumCall.messages[0].content, /ENTIRE transcript chronologically/i);
+    assert.match(sumCall.messages[0].content, /NEVER stop after the first speaker/i);
+    assert.match(sumCall.messages[0].content, /in English/i);
+    assert.match(sumCall.messages[1].content, /Speaker 1.*Speaker 2/);
+
+    // Local privacy fail-closed: unifyMeetingLanguage must reject without touching network
+    const callsBeforeLocal = capturedChatBodies.length;
+    coord.cfg.engine = 'local';
+    await assert.rejects(() => coord.unifyMeetingLanguage(id, 'pt'), /Cloud Groq AI is disabled/);
+    assert.equal(capturedChatBodies.length, callsBeforeLocal, 'Local engine must never call Groq for translation');
+  } finally {
+    Module._load = origLoad;
+    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+  }
+});

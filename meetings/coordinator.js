@@ -11,7 +11,38 @@ const { ipcMain, dialog } = require('electron');
 const { DualTrackChunker } = require('./chunker');
 const { MeetingDiarizer } = require('./diarizer');
 const { MeetingDetectionTracker } = require('./detector-classifier');
-const { GroqMeetingClient } = require('./groq-client');
+const {
+  GroqMeetingClient,
+  normalizeLangCode,
+  getLangName,
+  guessTextLanguage,
+  hasMixedLanguageMarkers,
+  detectDominantLanguage
+} = require('./groq-client');
+
+function trimOverlapPrefix(prevText, nextText) {
+  const prevRaw = String(prevText || '').trim();
+  const nextRaw = String(nextText || '').trim();
+  if (!prevRaw || !nextRaw) return nextRaw;
+  const norm = w => w.toLowerCase().replace(/^[^\p{L}\p{N}']+|[^\p{L}\p{N}']+$/gu, '');
+  const pWords = prevRaw.split(/\s+/).map(norm).filter(Boolean);
+  const nOrig = nextRaw.split(/\s+/);
+  const nWords = nOrig.map(norm);
+  const maxK = Math.min(6, pWords.length, nWords.length);
+  for (let k = maxK; k >= 1; k--) {
+    let match = true;
+    for (let i = 0; i < k; i++) {
+      if (!nWords[i] || pWords[pWords.length - k + i] !== nWords[i]) {
+        match = false;
+        break;
+      }
+    }
+    if (match && (k >= 2 || (nWords[0] && nWords[0].length >= 5))) {
+      return nOrig.slice(k).join(' ').replace(/^[,;:\-–—\s]+/, '').trim();
+    }
+  }
+  return nextRaw;
+}
 const {
   MeetingStore,
   createMeetingId,
@@ -42,6 +73,7 @@ class MeetingCoordinator {
       meetingHideFromShare: true,
       meetingBleedSuppress: true,
       meetingAutoSummarize: true,
+      meetingOutputLang: 'auto',        // 'auto' | 'en' | 'pt' | 'es' | 'fr' | 'de' | 'original'
       meetingRenderDevice: ''
     };
     this.dict = [];
@@ -662,10 +694,45 @@ class MeetingCoordinator {
   }
 
   _buildWhisperPrompt(meeting) {
+    // Pass ONLY glossary proper nouns + participant names — NEVER prior transcript sentences,
+    // which poison Whisper's language auto-detection in multilingual meetings and trigger repetition loops.
     const terms = (this.dict || []).map(d => d.to).filter(Boolean).join(', ');
     const participants = (meeting.participants || []).join(', ');
-    const tail = (meeting.segments || []).slice(-3).map(s => s.text).join(' ').slice(-220);
-    return [terms, participants, tail].filter(Boolean).join('. ').replace(/[\r\n]+/g, ' ').slice(0, 480);
+    return [terms, participants].filter(Boolean).join(', ').replace(/[\r\n]+/g, ' ').slice(0, 240);
+  }
+
+  _resolveMeetingTargetLang(segments, explicitLang = null) {
+    if (explicitLang !== null && explicitLang !== undefined) {
+      const ex = String(explicitLang).trim().toLowerCase();
+      if (ex === 'original') return '';
+      const normEx = normalizeLangCode(ex);
+      if (normEx) return normEx;
+    }
+    const mode = String(this.cfg.meetingOutputLang || 'auto').trim().toLowerCase();
+    if (mode === 'original') return '';
+    const normMode = normalizeLangCode(mode);
+    if (normMode) return normMode;
+    // 'auto' mode: use explicit speech language if set, else dominant language across meeting
+    const speechLang = normalizeLangCode(this.cfg.lang);
+    if (speechLang) return speechLang;
+    return detectDominantLanguage(segments, '');
+  }
+
+  _segmentNeedsTranslation(seg, targetLang, includeUnknownShort = false) {
+    const target = normalizeLangCode(targetLang);
+    if (!target) return false;
+    const rawText = String(seg.originalText || seg.text || '').trim();
+    if (!rawText) return false;
+    // Already translated to this exact target language
+    if (seg.translatedTo && normalizeLangCode(seg.translatedTo) === target) return false;
+    const srcLang = normalizeLangCode(seg.sourceLanguage || seg.language) || guessTextLanguage(rawText);
+    if (srcLang && srcLang !== target) return true;
+    if (hasMixedLanguageMarkers(rawText, target)) return true;
+    if (!srcLang && target === 'en' && /[äöüßçãõáàâéêíóôúñ]/i.test(rawText)) return true;
+    if (!srcLang && includeUnknownShort && rawText.length >= 4) return true;
+    // If segment was previously translated to a DIFFERENT language, re-check against original
+    if (seg.originalText && seg.translatedTo && normalizeLangCode(seg.translatedTo) !== target) return true;
+    return false;
   }
 
   _coalesceChunks(prev, next) {
@@ -751,19 +818,60 @@ class MeetingCoordinator {
           const attributed = session.diarizer.assignWhisperSegments(chunk, res.segments);
           if (!attributed.length) return;
 
+          const chunkLang = normalizeLangCode(res.language);
           const added = [];
           for (const seg of attributed) {
+            // Trim duplicated boundary words caused by hard-split audio overlap
+            let text = String(seg.text || '').trim();
+            const prevSameTrack = [...session.meeting.segments, ...added]
+              .filter(s => s.track === seg.track && s.endSec >= seg.startSec - 1.5 && s.startSec <= seg.startSec + 0.5)
+              .sort((a, b) => b.endSec - a.endSec)[0];
+            if (prevSameTrack && (prevSameTrack.originalText || prevSameTrack.text)) {
+              text = trimOverlapPrefix(prevSameTrack.originalText || prevSameTrack.text, text);
+            }
+            if (!text) continue;
+
+            const segLang = chunkLang || guessTextLanguage(text);
             const entry = {
               id: `seg_${++session.segSeq}`,
               speakerId: seg.speakerId,
               track: seg.track,
               startSec: Number(seg.startSec.toFixed(2)),
               endSec: Number(seg.endSec.toFixed(2)),
-              text: seg.text,
+              text,
+              language: segLang || undefined,
+              sourceLanguage: segLang || undefined,
               ts: Date.now()
             };
-            session.meeting.segments.push(entry);
             added.push(entry);
+          }
+          if (!added.length) return;
+
+          // Live single-language translation for foreign or mixed-language turns (Groq engine only)
+          if (this._canUseGroq() && String(this.cfg.meetingOutputLang || 'auto').toLowerCase() !== 'original') {
+            const liveTarget = this._resolveMeetingTargetLang([...session.meeting.segments, ...added]);
+            if (liveTarget) {
+              const toTranslate = added.filter(e => this._segmentNeedsTranslation(e, liveTarget));
+              if (toTranslate.length > 0) {
+                try {
+                  const tr = await this.groq.translateSegments({ segments: toTranslate, targetLang: liveTarget });
+                  for (const e of toTranslate) {
+                    const translated = tr.translations?.[e.id];
+                    if (translated && translated.toLowerCase() !== e.text.toLowerCase()) {
+                      e.originalText = e.text;
+                      e.translatedFrom = e.sourceLanguage || guessTextLanguage(e.text) || 'auto';
+                      e.translatedTo = liveTarget;
+                      e.language = liveTarget;
+                      e.text = translated;
+                    }
+                  }
+                } catch {}
+              }
+            }
+          }
+
+          for (const entry of added) {
+            session.meeting.segments.push(entry);
           }
 
           // Keep chronological order across mic & sys tracks
@@ -939,7 +1047,24 @@ class MeetingCoordinator {
         } catch {}
       }
 
-      // Re-check engine right before automatic summary (user may have switched to Local during speaker ID)
+      // Post-stop single-language normalization pass (unifies early mismatched turns or code-switching before summarizing)
+      if (this._canUseGroq() && String(this.cfg.meetingOutputLang || 'auto').toLowerCase() !== 'original' && latest.segments.length > 0) {
+        try {
+          const unified = await this._unifyMeetingLanguageInternal(meetingId, latest, null, false);
+          if (unified === null) {
+            this._emitRenderer('stopped', { meeting: null });
+            return { ok: true, meeting: null };
+          }
+          if (unified && unified.meeting) {
+            latest = unified.meeting;
+            if (unified.translatedCount > 0) {
+              this._emitRenderer('meeting_updated', { meeting: latest });
+            }
+          }
+        } catch {}
+      }
+
+      // Re-check engine right before automatic summary (user may have switched to Local during speaker ID / translation)
       const hasContent = latest.segments.length > 0 || (latest.notes || '').trim().length > 0;
       if (this._canUseGroq() && hasContent && this.cfg.meetingAutoSummarize !== false) {
         this._summarizingIds.add(meetingId);
@@ -955,7 +1080,8 @@ class MeetingCoordinator {
           latest = marked;
           this._emitRenderer('summarizing', { meetingId });
           try {
-            const summary = await this.groq.generateSummary(latest);
+            const outputLanguage = this._resolveMeetingTargetLang(latest.segments);
+            const summary = await this.groq.generateSummary({ ...latest, outputLanguage });
             try {
               const saved = await this._applyToFreshMeeting(meetingId, fresh => {
                 fresh.summary = summary;
@@ -1164,6 +1290,87 @@ class MeetingCoordinator {
     return { meeting, applied };
   }
 
+  async _unifyMeetingLanguageInternal(id, snap, explicitLang = null, throwOnConfigError = true) {
+    if (throwOnConfigError) this.groq._requireKey();
+    const targetLang = this._resolveMeetingTargetLang(snap.segments || [], explicitLang)
+      || detectDominantLanguage(snap.segments || [], 'en');
+    if (!targetLang) return { meeting: snap, targetLang: '', translatedCount: 0 };
+
+    const segs = snap.segments || [];
+    const hasKnownForeign = segs.some(s => this._segmentNeedsTranslation(s, targetLang, false));
+    const includeUnknownShort = Boolean(explicitLang || hasKnownForeign);
+    const restoreIds = new Set();
+    const candidates = [];
+    for (const s of segs) {
+      if (!this._segmentNeedsTranslation(s, targetLang, includeUnknownShort)) continue;
+      if (s.originalText && normalizeLangCode(s.sourceLanguage) === targetLang && !hasMixedLanguageMarkers(s.originalText, targetLang)) {
+        restoreIds.add(s.id);
+      } else {
+        candidates.push(s);
+      }
+    }
+    if (candidates.length === 0 && restoreIds.size === 0) {
+      return { meeting: snap, targetLang, translatedCount: 0 };
+    }
+    let tr = { translations: {} };
+    if (candidates.length > 0) {
+      this._emitStatus(`Translating ${candidates.length} segment${candidates.length === 1 ? '' : 's'} into ${getLangName(targetLang)}…`);
+      tr = await this.groq.translateSegments({ segments: candidates, targetLang });
+    }
+
+    let translatedCount = 0;
+    const updated = await this._applyToFreshMeeting(id, fresh => {
+      for (const seg of fresh.segments || []) {
+        if (restoreIds.has(seg.id) && seg.originalText) {
+          seg.text = seg.originalText;
+          delete seg.originalText;
+          delete seg.translatedFrom;
+          delete seg.translatedTo;
+          seg.language = targetLang;
+          translatedCount++;
+          continue;
+        }
+        const nextText = tr.translations?.[seg.id];
+        if (!nextText) continue;
+        const orig = seg.originalText || seg.text;
+        const srcLang = normalizeLangCode(seg.sourceLanguage || seg.language) || guessTextLanguage(orig) || 'auto';
+        if (nextText.trim().toLowerCase() !== orig.trim().toLowerCase()) {
+          seg.originalText = orig;
+          seg.sourceLanguage = srcLang;
+          seg.translatedFrom = srcLang;
+          seg.translatedTo = targetLang;
+          seg.language = targetLang;
+          seg.text = nextText;
+          translatedCount++;
+        } else if (seg.originalText && seg.translatedTo !== targetLang) {
+          // Restored back to original language
+          seg.text = orig;
+          delete seg.originalText;
+          delete seg.translatedFrom;
+          delete seg.translatedTo;
+          seg.language = targetLang;
+          translatedCount++;
+        }
+      }
+      if (translatedCount > 0) fresh.outputLanguage = targetLang;
+      return translatedCount > 0;
+    });
+    if (!updated) return null;
+    return { meeting: updated, targetLang, translatedCount };
+  }
+
+  async unifyMeetingLanguage(id, explicitLang = null) {
+    const snap = await this._readFreshIfExists(id);
+    if (!snap) throw new Error('Meeting not found');
+    const res = await this._unifyMeetingLanguageInternal(id, snap, explicitLang, true);
+    if (!res) throw new Error('Meeting no longer exists');
+    if (res.translatedCount > 0) {
+      this._emitRenderer('meeting_updated', { meeting: res.meeting });
+    }
+    this._emitStatus('');
+    return res;
+  }
+
   async generateSummary(id) {
     const snap = await this._readFreshIfExists(id);
     if (!snap) throw new Error('Meeting not found');
@@ -1174,7 +1381,8 @@ class MeetingCoordinator {
       if (!marked) return null;
       this._emitRenderer('summarizing', { meetingId: id });
       try {
-        const summary = await this.groq.generateSummary(marked);
+        const outputLanguage = this._resolveMeetingTargetLang(marked.segments);
+        const summary = await this.groq.generateSummary({ ...marked, outputLanguage });
         const meeting = await this._applyToFreshMeeting(id, (fresh, activeSess) => {
           fresh.summary = summary;
           if (!fresh.hasCustomTitle && summary.suggestedTitle) {
@@ -1220,7 +1428,8 @@ class MeetingCoordinator {
       summary: snap.summary,
       segments: snap.segments,
       speakers: snap.speakers,
-      history: snap.qa || []
+      history: snap.qa || [],
+      outputLanguage: this._resolveMeetingTargetLang(snap.segments)
     });
     const entry = {
       id: `qa_${Date.now().toString(36)}`,
@@ -1345,6 +1554,7 @@ class MeetingCoordinator {
     ipcMain.handle('meetings.reassignSegment', (_, id, segId, targetSpId) => this.reassignSegmentSpeaker(id, segId, targetSpId));
     ipcMain.handle('meetings.mergeSpeakers', (_, id, srcId, dstId) => this.mergeSpeakers(id, srcId, dstId));
     ipcMain.handle('meetings.identifySpeakers', (_, id) => this.identifySpeakers(id));
+    ipcMain.handle('meetings.unifyLanguage', (_, id, lang) => this.unifyMeetingLanguage(id, lang));
     ipcMain.handle('meetings.summarize', (_, id) => this.generateSummary(id));
     ipcMain.handle('meetings.toggleAction', (_, id, idx, done) => this.toggleActionItem(id, idx, done));
     ipcMain.handle('meetings.ask', (_, id, q) => this.askMeeting(id, q));
@@ -1409,4 +1619,4 @@ class MeetingCoordinator {
   }
 }
 
-module.exports = { MeetingCoordinator };
+module.exports = { MeetingCoordinator, trimOverlapPrefix };
