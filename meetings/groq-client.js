@@ -13,6 +13,37 @@ const SUMMARY_MODEL = 'openai/gpt-oss-120b';
 const FAST_MODEL = 'openai/gpt-oss-20b';
 
 // Common Whisper phantom hallucinations on near-silent clips
+const SUMMARY_TEMPLATES = {
+  executive: {
+    label: 'Executive Summary',
+    guidance: 'Focus on high-level outcomes, key metrics/facts, firm decisions, and clear next steps with owners.'
+  },
+  one_on_one: {
+    label: '1:1 Check-in',
+    guidance: 'Highlight progress updates, feedback/coaching points, blockers or concerns raised, career/growth items, and mutual follow-ups.'
+  },
+  sales: {
+    label: 'Sales / Discovery',
+    guidance: 'Extract customer pain points, requirements, budget/timeline/stakeholders, objections raised, competitive mentions, and concrete next steps.'
+  },
+  standup: {
+    label: 'Standup / Daily Sync',
+    guidance: 'Organize keyPoints by speaker/workstream covering completed work, current priorities, and blockers/dependencies.'
+  },
+  technical: {
+    label: 'Technical / Architecture',
+    guidance: 'Capture system architecture choices, tradeoffs discussed, bugs/risks identified, technical specifications, and engineering follow-ups.'
+  },
+  interview: {
+    label: 'Candidate Interview',
+    guidance: 'Summarize candidate background highlights, technical/role strengths, concerns or gaps observed, candidate questions, and hiring next steps.'
+  },
+  custom: {
+    label: 'Custom Template',
+    guidance: ''
+  }
+};
+
 const HALLUCINATION_PATTERNS = [
   /^thank(s| you)( very much)?[.!]*$/i,
   /^thanks for watching[.!]*$/i,
@@ -839,10 +870,77 @@ class GroqMeetingClient {
   }
 
   /**
-   * Generate structured meeting summary (Overview, Key Points, Decisions, Action Items).
-   * Automatically runs hierarchical map-reduce when transcripts exceed ~44k chars (2+ hour meetings).
+   * Transcribe an imported audio file buffer (MP3/M4A/WAV/OGG/FLAC/WEBM) via Groq Whisper.
+   * Respects engine privacy mode (fails closed outside Groq).
    */
-  async generateSummary({ title, app, createdAt, durationSec, participants, notes, segments, speakers, outputLanguage }) {
+  async transcribeAudioFileBuffer(buf, filename = 'audio.wav', opts = {}) {
+    const apiKey = this._requireKey();
+    const cfg = this.getConfig() || {};
+    const lang = cfg.lang && cfg.lang !== 'auto' ? cfg.lang : '';
+    const ext = path.extname(filename).toLowerCase();
+    const mimeMap = {
+      '.wav': 'audio/wav',
+      '.mp3': 'audio/mpeg',
+      '.m4a': 'audio/mp4',
+      '.mp4': 'audio/mp4',
+      '.ogg': 'audio/ogg',
+      '.flac': 'audio/flac',
+      '.webm': 'audio/webm'
+    };
+    const mime = mimeMap[ext] || 'application/octet-stream';
+    const form = new FormData();
+    form.append('file', new Blob([buf], { type: mime }), path.basename(filename));
+    form.append('model', WHISPER_MODEL);
+    form.append('response_format', 'verbose_json');
+    form.append('timestamp_granularities[]', 'segment');
+    form.append('temperature', '0');
+    if (lang) form.append('language', lang);
+    if (opts.prompt) form.append('prompt', String(opts.prompt).slice(0, 240));
+
+    const ac = new AbortController();
+    this._activeControllers.add(ac);
+    const timer = setTimeout(() => ac.abort(), opts.timeoutMs || 120000);
+    try {
+      const res = await this.fetchImpl(`${GROQ_BASE}/audio/transcriptions`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}` },
+        body: form,
+        signal: ac.signal
+      });
+      const bodyText = await res.text();
+      if (!res.ok) {
+        throw new Error(`Groq Whisper import error (${res.status}): ${redactSecrets(bodyText).slice(0, 220)}`);
+      }
+      const data = JSON.parse(bodyText);
+      const billedSecs = Number(data.duration) || 0;
+      if (billedSecs > 0) this.onUsage(billedSecs);
+      const rawSegs = Array.isArray(data.segments) && data.segments.length > 0
+        ? data.segments
+        : (data.text && data.text.trim() ? [{ start: 0, end: billedSecs, text: data.text.trim() }] : []);
+      const segments = rawSegs
+        .filter(s => !isLikelyHallucination(s, 0.08))
+        .map(s => ({
+          start: Math.max(0, Number(s.start) || 0),
+          end: Math.max(0, Number(s.end) || billedSecs),
+          text: cleanWhisperRepetitions(s.text)
+        }))
+        .filter(s => s.text.length > 0);
+      return {
+        language: normalizeLangCode(data.language) || normalizeLangCode(lang) || '',
+        duration: billedSecs,
+        segments
+      };
+    } finally {
+      clearTimeout(timer);
+      this._activeControllers.delete(ac);
+    }
+  }
+
+  /**
+   * Generate structured meeting summary (Overview, Key Points, Decisions, Action Items).
+   * Supports selectable summary templates and automatic map-reduce for 2+ hour transcripts.
+   */
+  async generateSummary({ title, app, createdAt, durationSec, participants, notes, segments, speakers, outputLanguage, template = 'executive', customTemplatePrompt = '' }) {
     const transcript = formatTranscriptText(segments, speakers);
     if (!transcript.trim() && !(notes || '').trim()) {
       return {
@@ -919,9 +1017,15 @@ class GroqMeetingClient {
       ? `\nUser's live manual notes (incorporate emphasis & context without fabricating):\n"""\n${notes.trim()}\n"""\n`
       : '';
 
+    const tplKey = SUMMARY_TEMPLATES[template] ? template : 'executive';
+    const tplGuidance = tplKey === 'custom' && String(customTemplatePrompt || '').trim()
+      ? `Custom template focus: ${String(customTemplatePrompt).trim().slice(0, 500)}`
+      : `Template style (${SUMMARY_TEMPLATES[tplKey].label}): ${SUMMARY_TEMPLATES[tplKey].guidance}`;
+
     const systemPrompt = [
       'You are an executive meeting notetaker inside Voxa.',
       'Produce an accurate, structured summary grounded strictly in the transcript and user notes.',
+      tplGuidance,
       'CRITICAL COVERAGE RULES:',
       '- Read and cover the ENTIRE transcript chronologically from the first timestamp to the very last timestamp.',
       '- Include ALL speakers and ALL distinct topics or segments discussed — NEVER stop after the first speaker or opening topic, even if the subject or spoken language changes partway through.',
@@ -976,6 +1080,7 @@ class GroqMeetingClient {
             .filter(a => a.task)
           : [],
         generatedAt: Date.now(),
+        template: tplKey,
         model: res.model
       };
     }
@@ -987,8 +1092,235 @@ class GroqMeetingClient {
       decisions: [],
       actionItems: [],
       generatedAt: Date.now(),
+      template: tplKey,
       model: res.model
     };
+  }
+
+  /**
+   * Live "What Did I Miss?" quick catch-up during an ongoing meeting (last N seconds).
+   */
+  async catchUpMeeting({ title, segments, speakers, windowSec = 300, outputLanguage }) {
+    this._requireKey();
+    const allSegs = Array.isArray(segments) ? segments : [];
+    if (!allSegs.length) {
+      return { recap: 'No transcript lines captured yet — keep listening and try again in a moment.', model: FAST_MODEL };
+    }
+    const maxSec = allSegs.reduce((mx, s) => Math.max(mx, Number(s.endSec) || Number(s.startSec) || 0), 0);
+    const cutoff = Math.max(0, maxSec - windowSec);
+    const recent = allSegs.filter(s => (Number(s.endSec) || Number(s.startSec) || 0) >= cutoff);
+    const chosen = recent.length >= 2 ? recent : allSegs.slice(-15);
+    const transcript = formatTranscriptText(chosen, speakers).slice(-20000);
+    const targetCode = normalizeLangCode(outputLanguage) || detectDominantLanguage(chosen);
+    const targetName = getLangName(targetCode);
+
+    const res = await this.chatCompletion([
+      {
+        role: 'system',
+        content: [
+          'You are a live meeting catch-up assistant inside Voxa.',
+          `Give an ultra-concise 3-5 bullet "What you just missed" recap in ${targetName}.`,
+          'Highlight: what is currently being discussed, any decision just made, and any direct question or open item.',
+          'Cite timestamps like [04:12]. Be scannable in under 5 seconds. Never invent details.'
+        ].join('\n')
+      },
+      {
+        role: 'user',
+        content: `Live meeting "${title || 'Meeting'}" (recent transcript):\n\n${transcript}`
+      }
+    ], { model: FAST_MODEL, fallbackModel: SUMMARY_MODEL, maxTokens: 600, temperature: 0.2 });
+
+    return { recap: res.text, model: res.model };
+  }
+
+  /**
+   * Draft a crisp follow-up email grounded strictly in the meeting summary, notes, and transcript.
+   * Returned as text for the user to review/copy — NEVER sent automatically.
+   */
+  async draftFollowUpEmail({ title, createdAt, participants, summary, notes, segments, speakers, outputLanguage }) {
+    this._requireKey();
+    const targetCode = normalizeLangCode(outputLanguage) || detectDominantLanguage(segments || []);
+    const targetName = getLangName(targetCode);
+    const meetingDate = formatMeetingDate(createdAt);
+    const sumBlock = summary
+      ? [
+          `Overview: ${summary.overview || ''}`,
+          summary.keyPoints?.length ? `Key points:\n- ${summary.keyPoints.join('\n- ')}` : '',
+          summary.decisions?.length ? `Decisions:\n- ${summary.decisions.join('\n- ')}` : '',
+          summary.actionItems?.length
+            ? `Action items:\n${summary.actionItems.map(a => `- ${a.owner || 'Unassigned'}: ${a.task}${a.due ? ` (${a.due})` : ''}`).join('\n')}`
+            : ''
+        ].filter(Boolean).join('\n\n')
+      : formatTranscriptText((segments || []).slice(0, 80), speakers).slice(0, 16000);
+
+    const res = await this.chatCompletion([
+      {
+        role: 'system',
+        content: [
+          'You draft concise, professional post-meeting follow-up emails.',
+          `Write in ${targetName}.`,
+          'Start with "Subject: ..." on the first line, then a blank line, then a brief friendly greeting, short summary of outcomes/decisions, bulleted next steps with owners, and a crisp sign-off.',
+          'Ground every point strictly in the provided meeting record. Never invent dates, prices, or commitments.'
+        ].join('\n')
+      },
+      {
+        role: 'user',
+        content: [
+          `Meeting: ${title || 'Meeting'} (${meetingDate})`,
+          participants?.length ? `Participants: ${participants.join(', ')}` : '',
+          notes?.trim() ? `Manual notes:\n${notes.trim().slice(0, 2000)}` : '',
+          `Meeting content:\n${sumBlock}`
+        ].filter(Boolean).join('\n\n')
+      }
+    ], { model: SUMMARY_MODEL, fallbackModel: FAST_MODEL, maxTokens: 1200, temperature: 0.25 });
+
+    return { email: res.text, model: res.model };
+  }
+
+  /**
+   * Cross-meeting "Ask All Meetings" Q&A grounded across the user's entire meeting history.
+   */
+  async askAllMeetings({ question, meetings, outputLanguage }) {
+    this._requireKey();
+    const q = String(question || '').trim();
+    if (!q) throw new Error('Ask a question first.');
+    const list = Array.isArray(meetings) ? meetings : [];
+    if (!list.length) {
+      return { answer: 'No recorded meetings are available to search yet.', sources: [], model: SUMMARY_MODEL };
+    }
+
+    const qTerms = q.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(w => w.length >= 2);
+    const termSet = new Set(qTerms);
+    const passages = [];
+
+    for (const m of list) {
+      const speakers = m.speakers || {};
+      const dateStr = formatMeetingDate(m.createdAt);
+      const pushPassage = (text, startSec, spName, boost = 0) => {
+        const clean = String(text || '').trim();
+        if (!clean) return;
+        const low = `${m.title || ''} ${spName || ''} ${clean}`.toLowerCase();
+        let score = boost;
+        if (low.includes(q.toLowerCase())) score += 8;
+        for (const t of termSet) {
+          if (low.includes(t)) score += 2;
+        }
+        if (score > 0 || list.length <= 5) {
+          passages.push({
+            score: score + (m.createdAt ? Math.min(1, m.createdAt / 1e14) : 0),
+            meetingId: m.id,
+            meetingTitle: m.title || 'Untitled Meeting',
+            dateStr,
+            startSec,
+            spName,
+            text: clean.slice(0, 500)
+          });
+        }
+      };
+
+      if (m.summary?.overview) pushPassage(`Overview: ${m.summary.overview}`, null, '', 1.5);
+      for (const kp of m.summary?.keyPoints || []) pushPassage(`Key point: ${kp}`, null, '', 1.2);
+      for (const d of m.summary?.decisions || []) pushPassage(`Decision: ${d}`, null, '', 1.5);
+      for (const a of m.summary?.actionItems || []) {
+        pushPassage(`Action (${a.owner || 'Unassigned'}, ${a.done ? 'done' : 'open'}): ${a.task}${a.due ? ` [${a.due}]` : ''}`, null, '', 1.4);
+      }
+      if (m.notes?.trim()) pushPassage(`Notes: ${m.notes.trim()}`, null, '', 1.2);
+      for (const seg of m.segments || []) {
+        const spName = speakers[seg.speakerId]?.name || seg.speakerId;
+        pushPassage(seg.text, seg.startSec, spName, 0);
+      }
+    }
+
+    passages.sort((a, b) => b.score - a.score);
+    const picked = [];
+    let chars = 0;
+    const usedMeetings = new Map();
+    for (const p of passages) {
+      const tsTag = p.startSec != null ? ` @ ${formatTimestamp(p.startSec)}` : '';
+      const line = `[${p.meetingTitle} | ${p.dateStr}${tsTag}] ${p.spName ? p.spName + ': ' : ''}${p.text}`;
+      if (chars + line.length + 2 > 34000) continue;
+      picked.push(line);
+      chars += line.length + 2;
+      if (!usedMeetings.has(p.meetingId)) {
+        usedMeetings.set(p.meetingId, { id: p.meetingId, title: p.meetingTitle, date: p.dateStr });
+      }
+      if (picked.length >= 90) break;
+    }
+
+    if (!picked.length) {
+      return { answer: 'None of your recorded meetings appear to mention that topic.', sources: [], model: SUMMARY_MODEL };
+    }
+
+    const langHint = normalizeLangCode(outputLanguage)
+      ? `Reply in ${getLangName(outputLanguage)} unless the user explicitly asks in another language.`
+      : 'Reply in the same language as the user question.';
+
+    const res = await this.chatCompletion([
+      {
+        role: 'system',
+        content: [
+          'You are Voxa\'s cross-meeting AI assistant answering questions across the user\'s meeting library.',
+          'Ground every claim strictly in the provided meeting excerpts.',
+          'Cite each fact with the exact meeting title and timestamp when available, e.g. [Q4 Roadmap | 04:18].',
+          'If the excerpts do not contain the answer, say so plainly.',
+          langHint
+        ].join('\n')
+      },
+      {
+        role: 'user',
+        content: `Question: ${q}\n\nRelevant excerpts across meetings:\n${picked.join('\n')}`
+      }
+    ], { model: SUMMARY_MODEL, fallbackModel: FAST_MODEL, maxTokens: 1800, temperature: 0.2 });
+
+    return {
+      answer: res.text,
+      sources: [...usedMeetings.values()].slice(0, 8),
+      model: res.model
+    };
+  }
+
+  /**
+   * Generate a Pre-Meeting Brief for an upcoming calendar event from related past meetings.
+   */
+  async generatePreMeetingBrief({ event, relatedMeetings, outputLanguage }) {
+    this._requireKey();
+    const rel = Array.isArray(relatedMeetings) ? relatedMeetings : [];
+    const targetName = getLangName(normalizeLangCode(outputLanguage) || 'en');
+    const contextBlocks = rel.map(m => {
+      const openActs = (m.summary?.actionItems || []).filter(a => !a.done);
+      return [
+        `### ${m.title} (${formatMeetingDate(m.createdAt)})`,
+        m.summary?.overview ? `Overview: ${m.summary.overview}` : '',
+        m.summary?.decisions?.length ? `Decisions: ${m.summary.decisions.join('; ')}` : '',
+        openActs.length ? `Open action items:\n${openActs.map(a => `- ${a.owner}: ${a.task}${a.due ? ` (${a.due})` : ''}`).join('\n')}` : '',
+        m.notes?.trim() ? `Notes: ${m.notes.trim().slice(0, 600)}` : ''
+      ].filter(Boolean).join('\n');
+    }).join('\n\n');
+
+    if (!contextBlocks.trim()) {
+      return { brief: 'No prior meetings with these attendees or topic yet — start fresh!', model: FAST_MODEL };
+    }
+
+    const res = await this.chatCompletion([
+      {
+        role: 'system',
+        content: [
+          `You prepare concise pre-meeting briefs in ${targetName}.`,
+          'Synthesize prior context, unresolved action items to follow up on, and 2-4 concrete talking points for the upcoming call.',
+          'Ground every line strictly in the provided prior meeting records.'
+        ].join('\n')
+      },
+      {
+        role: 'user',
+        content: [
+          `Upcoming meeting: ${event.title}`,
+          event.participants?.length ? `Attendees: ${event.participants.join(', ')}` : '',
+          `\nRelated prior meetings:\n${contextBlocks.slice(0, 20000)}`
+        ].filter(Boolean).join('\n')
+      }
+    ], { model: FAST_MODEL, fallbackModel: SUMMARY_MODEL, maxTokens: 900, temperature: 0.2 });
+
+    return { brief: res.text, model: res.model };
   }
 
   /**
@@ -1096,6 +1428,7 @@ module.exports = {
   WHISPER_MODEL,
   SUMMARY_MODEL,
   FAST_MODEL,
+  SUMMARY_TEMPLATES,
   LANG_NAMES,
   normalizeLangCode,
   getLangName,

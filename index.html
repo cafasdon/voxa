@@ -54,6 +54,7 @@ main{padding:clamp(20px,3vw,40px);max-width:1040px;width:100%}
   <nav class="nav" id="nav">
     <button data-v="home" aria-current="true">Home</button>
     <button data-v="meetings" id="navMeetings">Meetings<span class="mtg-nav-dot" id="mtgNavDot"></span></button>
+    <button data-v="scratchpad" id="navScratchpad">Scratchpad</button>
     <button data-v="features">Features</button>
     <button data-v="history">History</button>
     <button data-v="style">Style</button>
@@ -127,9 +128,15 @@ main{padding:clamp(20px,3vw,40px);max-width:1040px;width:100%}
     <div class="mtg-topbar">
       <div class="mtg-topbar-left">
         <h1>Meetings</h1>
+        <div class="mtg-mode-tabs" role="tablist" aria-label="Meetings workspace mode">
+          <button type="button" class="mtg-mode-tab on" data-mview="meetings" aria-selected="true">Meetings</button>
+          <button type="button" class="mtg-mode-tab" data-mview="askall" aria-selected="false">Ask All</button>
+          <button type="button" class="mtg-mode-tab" data-mview="actions" aria-selected="false">Action Items</button>
+        </div>
         <span class="mtg-status-msg" id="mtgStatusMsg" role="status" aria-live="polite"></span>
       </div>
       <div class="mtg-topbar-right">
+        <button type="button" class="mtg-btn sm" id="mtgImportBtn" title="Import .vtt, .srt, .txt, .wav, .mp3, or .m4a">⬆ Import</button>
         <button type="button" class="mtg-btn primary" id="mtgStartBtn">● Start Meeting</button>
         <button type="button" class="mtg-btn" id="mtgPauseBtn" style="display:none">⏸ Pause</button>
         <button type="button" class="mtg-btn danger" id="mtgStopBtn" style="display:none">■ Stop &amp; Summarize</button>
@@ -150,9 +157,58 @@ main{padding:clamp(20px,3vw,40px);max-width:1040px;width:100%}
         <div class="mtg-meter"><span>System</span><div class="mtg-meter-track"><div class="mtg-meter-fill sys" id="mtgSysFill"></div></div></div>
       </div>
       <span class="mtg-queue-badge" id="mtgQueueBadge">Listening (Mic + System)</span>
+      <button type="button" class="mtg-btn sm" id="mtgCatchUpBtn" title="Summarize what was discussed in the last 5 minutes">⚡ Catch Me Up</button>
     </div>
 
-    <div class="mtg-grid">
+    <div class="mtg-drawer" id="mtgCatchUpBox" style="display:none">
+      <div class="mtg-drawer-head">
+        <strong>⚡ Live Catch-Up</strong>
+        <button type="button" class="mtg-btn sm" id="mtgCatchUpClose">Close</button>
+      </div>
+      <div class="mtg-drawer-body" id="mtgCatchUpBody"></div>
+    </div>
+
+    <div class="mtg-drawer" id="mtgBriefBox" style="display:none">
+      <div class="mtg-drawer-head">
+        <strong id="mtgBriefTitle">📋 Pre-Meeting Brief</strong>
+        <button type="button" class="mtg-btn sm" id="mtgBriefClose">Close</button>
+      </div>
+      <div class="mtg-drawer-body" id="mtgBriefBody"></div>
+    </div>
+
+    <div id="mtgAskAllView" class="mtg-panel-view" style="display:none">
+      <div class="mtg-header-card">
+        <div class="mtg-header-top">
+          <strong>Ask Across All Meetings</strong>
+          <span class="mute small">Searches summaries, notes, action items, and transcripts across your library.</span>
+        </div>
+        <div class="mtg-qa-chips" id="mtgAskAllChips">
+          <button type="button" class="mtg-qa-chip" data-askall-q="What are all my open action items and commitments across recent meetings?">All open commitments</button>
+          <button type="button" class="mtg-qa-chip" data-askall-q="What key decisions were made recently?">Recent decisions</button>
+          <button type="button" class="mtg-qa-chip" data-askall-q="What risks or blockers came up across my meetings?">Blockers &amp; risks</button>
+        </div>
+        <div class="mtg-qa-list" id="mtgAskAllList" style="min-height:220px;max-height:420px;overflow-y:auto"></div>
+        <form class="mtg-qa-form" id="mtgAskAllForm">
+          <input id="mtgAskAllInp" aria-label="Ask across all meetings" placeholder="Ask anything across all your meetings…" autocomplete="off">
+          <button type="submit" class="mtg-btn primary sm" id="mtgAskAllBtn">Ask All</button>
+        </form>
+      </div>
+    </div>
+
+    <div id="mtgActionsView" class="mtg-panel-view" style="display:none">
+      <div class="mtg-header-card">
+        <div class="mtg-header-top">
+          <strong>Global Action Items</strong>
+          <div class="mtg-header-acts">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" id="mtgActOnlyOpen" checked style="width:16px;height:16px">Open only</label>
+            <button type="button" class="mtg-btn sm" id="mtgActRefreshBtn">↻ Refresh</button>
+          </div>
+        </div>
+        <div id="mtgGlobalActionsList" class="mtg-global-acts"></div>
+      </div>
+    </div>
+
+    <div class="mtg-grid" id="mtgMainGrid">
       <div class="mtg-list-col">
         <div class="mtg-upcoming" id="mtgUpcomingWrap" style="display:none">
           <div class="mtg-up-head">
@@ -187,6 +243,7 @@ main{padding:clamp(20px,3vw,40px);max-width:1040px;width:100%}
             <div class="mtg-header-top">
               <input class="mtg-title-inp" id="mtgTitleInp" aria-label="Meeting title">
               <div class="mtg-header-acts">
+                <button type="button" class="mtg-btn sm" id="mtgEmailBtn" title="Draft a follow-up email from this meeting (copy-only, never sent)">✉ Follow-Up</button>
                 <button type="button" class="mtg-btn sm" id="mtgCopySumBtn">Copy Summary</button>
                 <button type="button" class="mtg-btn sm" id="mtgCopyTrBtn">Copy Transcript</button>
                 <button type="button" class="mtg-btn sm" id="mtgCopyMdBtn">Copy MD</button>
@@ -194,6 +251,19 @@ main{padding:clamp(20px,3vw,40px);max-width:1040px;width:100%}
               </div>
             </div>
             <div class="mtg-header-meta" id="mtgMetaLine"></div>
+            <div class="mtg-audio-bar" id="mtgAudioBar" style="display:none">
+              <audio id="mtgAudioEl" controls preload="metadata"></audio>
+            </div>
+            <div class="mtg-drawer" id="mtgEmailBox" style="display:none;margin-top:4px">
+              <div class="mtg-drawer-head">
+                <strong>✉ Follow-Up Email Draft (not sent)</strong>
+                <div class="mtg-header-acts">
+                  <button type="button" class="mtg-btn primary sm" id="mtgEmailCopyBtn">Copy Draft</button>
+                  <button type="button" class="mtg-btn sm" id="mtgEmailCloseBtn">Close</button>
+                </div>
+              </div>
+              <textarea id="mtgEmailTxt" class="mtg-email-area" rows="8" aria-label="Follow-up email draft"></textarea>
+            </div>
             <div class="mtg-participants">
               <span class="mute small" style="font-size:12px">Participants:</span>
               <div id="mtgPartList" style="display:contents"></div>
@@ -209,7 +279,18 @@ main{padding:clamp(20px,3vw,40px);max-width:1040px;width:100%}
                   <button type="button" class="mtg-subtab" role="tab" aria-selected="false" aria-controls="mtgTabSummary" data-mtab="summary">Summary</button>
                   <button type="button" class="mtg-subtab" role="tab" aria-selected="false" aria-controls="mtgTabAsk" data-mtab="ask">Ask Meeting</button>
                 </div>
-                <button type="button" class="mtg-btn sm" id="mtgGenSumBtn">Generate Summary</button>
+                <div class="mtg-pane-acts">
+                  <select id="mtgSumTpl" class="mtg-tpl-sel" aria-label="Summary template" title="Summary template">
+                    <option value="executive">Executive</option>
+                    <option value="one_on_one">1:1 Check-in</option>
+                    <option value="sales">Sales / Discovery</option>
+                    <option value="standup">Standup</option>
+                    <option value="technical">Technical</option>
+                    <option value="interview">Interview</option>
+                    <option value="custom">Custom</option>
+                  </select>
+                  <button type="button" class="mtg-btn sm" id="mtgGenSumBtn">Generate Summary</button>
+                </div>
               </div>
 
               <div class="mtg-pane-body" id="mtgTabNotes" role="tabpanel">
@@ -269,6 +350,27 @@ main{padding:clamp(20px,3vw,40px);max-width:1040px;width:100%}
       </div>
     </div>
   </div>
+</section>
+
+<section class="view" id="v-scratchpad">
+  <div class="head">
+    <div>
+      <h1>Voice Scratchpad</h1>
+      <p class="mute small" style="margin:4px 0 0">Capture quick voice thoughts locally without pasting into other apps. Searchable via Voxa's local MCP server.</p>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <button type="button" class="mtg-btn primary" id="spRecBtn">● Record Voice Note</button>
+      <input id="spSearch" placeholder="Search scratchpad…" style="width:210px">
+    </div>
+  </div>
+  <div class="mtg-header-card" style="margin-bottom:14px">
+    <textarea id="spDraft" rows="3" placeholder="Click Record Voice Note to dictate directly here, or type a quick thought…" aria-label="New scratchpad note"></textarea>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+      <span class="mute small" id="spStatus"></span>
+      <button type="button" class="mtg-btn primary sm" id="spSaveBtn">Save Note</button>
+    </div>
+  </div>
+  <div id="spList" class="sp-list"></div>
 </section>
 
 <style>
@@ -380,7 +482,12 @@ code{font-size:13px;background:var(--plane);padding:2px 6px;border-radius:6px;ov
       <label class="tog"><input type="checkbox" id="hands">Hands-free: double-tap the talk key to lock recording on, tap once to stop</label>
       <label class="tog"><input type="checkbox" id="autoPaste">Paste into the active app</label>
       <label class="tog"><input type="checkbox" id="aiClean">AI clean-up with Claude</label>
+      <label class="tog"><input type="checkbox" id="appStyleAuto">Auto-switch style by active app (Chat, Email, AI Prompt, Notes)</label>
+      <label class="tog"><input type="checkbox" id="screenContext">Use active window / IDE file title for spelling context</label>
+      <label class="tog"><input type="checkbox" id="whisperMode">Whisper Mode: boost quiet / whispered speech in dictation &amp; meetings</label>
+      <label class="tog"><input type="checkbox" id="zeroRetention">Privacy mode: do not save dictation history</label>
       <label class="tog"><input type="checkbox" id="notify">Notify when text is pasted</label>
+      <div class="btnrow" style="margin-top:6px"><button type="button" id="clearHistBtn">Clear dictation history</button></div>
     </div>
     <h2>Meeting Notetaker</h2>
     <label class="f">Auto-detect meetings<small>Detects active calls in Teams, Zoom, Google Meet, Discord, Slack, and Webex.</small><select id="mtgDetect">
@@ -404,8 +511,23 @@ code{font-size:13px;background:var(--plane);padding:2px 6px;border-radius:6px;ov
       <label class="tog"><input type="checkbox" id="mtgHideShare">Hide floating indicator from screen shares</label>
       <label class="tog"><input type="checkbox" id="mtgBleed">Suppress speaker echo / bleed into microphone</label>
       <label class="tog"><input type="checkbox" id="mtgAutoSum">Auto-summarize with Groq when a meeting ends</label>
+      <label class="tog"><input type="checkbox" id="mtgSaveAudio">Save meeting audio locally (.wav) for timestamped playback</label>
     </div>
+    <label class="f" style="grid-column:1/-1">Custom summary template instructions<small>Used when Summary template is set to Custom.</small><input id="mtgCustomTpl" placeholder="e.g. Focus on customer risks, budget numbers, and engineering deadlines."></label>
     <div class="btnrow"><button type="button" id="mtgDevRef">Refresh system audio devices</button></div>
+    <h2>Speaker Voice Profiles</h2>
+    <p class="mute small" style="grid-column:1/-1;margin:4px 0 8px">When you rename or confirm a remote speaker, Voxa saves their local voiceprint so returning colleagues are recognised automatically in future calls.</p>
+    <div id="vpList" class="vp-list" style="grid-column:1/-1"></div>
+    <h2>Local MCP Server (AI Tools)</h2>
+    <p class="mute small" style="grid-column:1/-1;margin:4px 0 8px">Connect Claude Desktop, Claude Code, Cursor, or T3 Code directly to your local meetings, action items, scratchpad, and upcoming calendar (read-only, zero cloud server, never exposes API keys).</p>
+    <div class="cal-add-card" id="mcpCard" style="grid-column:1/-1">
+      <div class="cal-add-foot">
+        <button type="button" class="mtg-btn primary sm" id="mcpCopyJsonBtn">Copy MCP Config JSON</button>
+        <button type="button" class="mtg-btn sm" id="mcpCopyCmdBtn">Copy Command</button>
+        <span class="mute small" id="mcpPathLbl"></span>
+      </div>
+      <pre id="mcpJsonPre" class="mcp-pre"></pre>
+    </div>
     <h2>Calendars (Multi-Account)</h2>
     <p class="mute small" style="grid-column:1/-1;margin:4px 0 10px">Connect any number of work or personal calendars (ICS URL, Google Calendar, Microsoft 365, CalDAV, or Classic Outlook). Credentials are encrypted locally on this PC via Windows DPAPI and auto-populate meeting titles and attendees for speaker identification.</p>
     <div id="calAccList" class="cal-acc-list" style="grid-column:1/-1"></div>
@@ -518,8 +640,8 @@ const MODES=[
  {id:'raw',n:'Raw',d:'Exactly what the engine heard. No AI.',p:''}];
 const isWin=()=>plat==='win32';
 let D=null,sample=null,dict=null,plat='',home='',dir='',full=false,engineOk=false,regKey='';
-let st={cfg:{engine:'groq',groqKey:'',localCmd:'whisper-cli -m "%USERPROFILE%\\whisper\\ggml-base.en.bin" -f "{file}" -nt -np',hotkey:'CmdOrCtrl+Shift+Space',holdKeys:['ControlLeft','AltLeft'],mic:'',mode:'clean',autoPaste:true,aiClean:true,notify:false,custom:'Write like a confident founder: short sentences, no fluff.',wake:'Voxa',lang:'en',hands:true},hist:[],dict:[{from:'claude code',to:'Claude Code'},{from:'n eight n',to:'n8n'},{from:'go high level',to:'GoHighLevel'}],snips:[{trigger:'my booking link',text:'You can grab a time that works for you here: https://cal.com/your-link'}]};
-let phase='idle',t0=0,rec=null,liveTxt='',finals='';
+let st={cfg:{engine:'groq',groqKey:'',localCmd:'whisper-cli -m "%USERPROFILE%\\whisper\\ggml-base.en.bin" -f "{file}" -nt -np',hotkey:'CmdOrCtrl+Shift+Space',holdKeys:['ControlLeft','AltLeft'],mic:'',mode:'clean',autoPaste:true,aiClean:true,appStyleAuto:false,screenContext:true,whisperMode:false,zeroRetention:false,notify:false,custom:'Write like a confident founder: short sentences, no fluff.',wake:'Voxa',lang:'en',hands:true},hist:[],dict:[{from:'claude code',to:'Claude Code'},{from:'n eight n',to:'n8n'},{from:'go high level',to:'GoHighLevel'}],snips:[{trigger:'my booking link',text:'You can grab a time that works for you here: https://cal.com/your-link'}]};
+let phase='idle',t0=0,rec=null,liveTxt='',finals='',activeCtx={processName:'',windowTitle:''};
 
 /* ---------- storage ---------- */
 let saveT;
@@ -551,12 +673,16 @@ function renderStats(){renderUsage();
  const saved=Math.max(0,st.hist.reduce((a,h)=>a+h.words/40-h.secs/60,0));$('#sSaved').textContent=saved>=60?(saved/60).toFixed(1)+'h':Math.round(saved)+'m';
  $('#sCount').textContent=st.hist.length}
 function when(t){const d=new Date(t);return d.toLocaleDateString(undefined,{month:'short',day:'numeric'})+' · '+d.toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})}
-function entryHTML(h){const m=MODES.find(x=>x.id===h.mode);return `<div class="entry"><p>${esc(h.out)}</p><div class="acts"><button data-copy="${h.t}">Copy</button><button data-del="${h.t}" aria-label="Delete">✕</button></div><div class="meta">${esc(when(h.t))} · ${esc(m?m.n:h.mode)} · ${h.words} words · ${h.secs.toFixed(1)}s</div></div>`}
+function entryHTML(h){const m=MODES.find(x=>x.id===h.mode);return `<div class="entry" data-entry="${h.t}"><p>${esc(h.out)}</p><div class="acts"><button data-copy="${h.t}">Copy</button><button data-teach="${h.t}" title="Teach a spelling correction to Dictionary">+ Dict</button><button data-del="${h.t}" aria-label="Delete">✕</button></div><div class="meta">${esc(when(h.t))} · ${esc(m?m.n:h.mode)}${h.app?' · '+esc(h.app):''} · ${h.words} words · ${h.secs.toFixed(1)}s</div></div>`}
 function renderRecent(){const r=st.hist.slice(0,4);$('#recent').innerHTML=r.length?r.map(entryHTML).join(''):'<div class="empty">Nothing yet. Your first dictation shows up here.</div>';renderStats()}
 function renderHist(){const q=$('#q').value.toLowerCase();const r=st.hist.filter(h=>!q||h.out.toLowerCase().includes(q)||h.raw.toLowerCase().includes(q));$('#hist').innerHTML=r.length?r.map(entryHTML).join(''):'<div class="empty">'+(q?'No matches.':'No history yet.')+'</div>'}
 $('#q').oninput=renderHist;
-document.addEventListener('click',async e=>{const c=e.target.closest('[data-copy]'),d=e.target.closest('[data-del]');
+document.addEventListener('click',async e=>{const c=e.target.closest('[data-copy]'),d=e.target.closest('[data-del]'),th=e.target.closest('[data-teach]');
  if(c){const h=st.hist.find(x=>x.t==c.dataset.copy);try{await navigator.clipboard.writeText(h.out);c.textContent='Copied'}catch{c.textContent='Select & copy'}setTimeout(()=>c.textContent='Copy',1400)}
+ if(th){const entry=th.closest('.entry');const existing=entry?.querySelector('.teach-bar');if(existing){existing.remove();return}
+  const bar=document.createElement('div');bar.className='teach-bar';bar.innerHTML='<input placeholder="Misheard word/phrase" data-tf><input placeholder="Correct spelling" data-tt><button type="button" data-tsave>Save</button>';
+  entry.appendChild(bar);bar.querySelector('[data-tf]').focus();
+  bar.querySelector('[data-tsave]').onclick=()=>{const fr=bar.querySelector('[data-tf]').value.trim(),to=bar.querySelector('[data-tt]').value.trim();if(!fr||!to)return;st.dict.unshift({from:fr,to});save();renderRows();window.__voxaOnConfigChanged?.();bar.remove();toast('Added "'+fr+' → '+to+'" to Dictionary.')}}
  if(d){st.hist=st.hist.filter(x=>x.t!=d.dataset.del);save();renderRecent();renderHist()}});
 function renderChips(){$('#chips').innerHTML=MODES.map(m=>`<button class="chip" data-mode="${m.id}" aria-pressed="${st.cfg.mode===m.id}">${m.n}</button>`).join('');
  $('#modes').innerHTML=MODES.map(m=>`<button class="mode" data-mode="${m.id}" aria-pressed="${st.cfg.mode===m.id}"><b>${m.n}</b><span>${m.d}</span></button>`).join('')}
@@ -570,11 +696,14 @@ $('#dictAdd').onsubmit=e=>{e.preventDefault();st.dict.unshift({from:$('#dFrom').
 $('#snipAdd').onsubmit=e=>{e.preventDefault();st.snips.unshift({trigger:$('#sTrig').value.trim(),text:$('#sText').value});$('#sTrig').value=$('#sText').value='';save();renderRows()};
 function bindSettings(){const c=st.cfg;
  for(const k of ['engine','groqKey','localCmd','lang','wake'])$('#'+k).value=c[k];
- $('#customTxt').value=c.custom;$('#autoPaste').checked=c.autoPaste;$('#aiClean').checked=c.aiClean;$('#notify').checked=c.notify;$('#hands').checked=c.hands!==false;$('#wakeEx').textContent=c.wake;
+ $('#customTxt').value=c.custom;$('#autoPaste').checked=c.autoPaste;$('#aiClean').checked=c.aiClean;$('#appStyleAuto').checked=Boolean(c.appStyleAuto);$('#screenContext').checked=c.screenContext!==false;$('#whisperMode').checked=Boolean(c.whisperMode);$('#zeroRetention').checked=Boolean(c.zeroRetention);$('#notify').checked=c.notify;$('#hands').checked=c.hands!==false;$('#wakeEx').textContent=c.wake;
  for(const k of ['engine','groqKey','localCmd','lang','wake'])$('#'+k).onchange=()=>{c[k]=$('#'+k).value.trim();save();$('#wakeEx').textContent=c.wake;status();window.__voxaOnConfigChanged?.()};
  
  $('#customTxt').onchange=()=>{c.custom=$('#customTxt').value;save()};
- for(const k of ['autoPaste','aiClean','notify'])$('#'+k).onchange=()=>{c[k]=$('#'+k).checked;save()};$('#hands').onchange=()=>{c.hands=$('#hands').checked;save();startWatcher()}
+ for(const k of ['autoPaste','aiClean','appStyleAuto','screenContext','zeroRetention','notify'])$('#'+k).onchange=()=>{c[k]=$('#'+k).checked;save()};
+ $('#whisperMode').onchange=()=>{c.whisperMode=$('#whisperMode').checked;save();window.__voxaOnConfigChanged?.()};
+ $('#clearHistBtn').onclick=()=>{st.hist=[];save();renderRecent();renderHist();toast('Dictation history cleared.')};
+ $('#hands').onchange=()=>{c.hands=$('#hands').checked;save();startWatcher()}
  $('#micSel').onchange=()=>{c.mic=$('#micSel').value;save();startWatcher();window.__voxaOnConfigChanged?.()};$('#micRef').onclick=()=>startWatcher();renderMics()}
 
 /* ---------- status / banner ---------- */
@@ -850,7 +979,7 @@ function onHold(l,out){if(l.startsWith('mic|')){micsTmp.push(l.split('|').slice(
  if(l==='ready'){mics=micsTmp;renderMics();wReady=true;status();log('key watcher ready, '+mics.length+' microphones');return}
  if(l==='pasted'||l.startsWith('pasteerr')){if(pendingPaste){pendingPaste(l);pendingPaste=null}return}
  if(l.startsWith('warn')){log(l);return}if(l==='hookfail'){log('keyboard hook failed: the key will still type');return}
- if(l==='DOWN'){log('key down');if(phase==='idle'){holdSkip=false;phase='rec';t0=performance.now();ui()}else holdSkip=true;return}
+ if(l==='DOWN'){log('key down');if(phase==='idle'){holdSkip=false;phase='rec';t0=performance.now();activeCtx={processName:'',windowTitle:''};if(st.cfg.appStyleAuto||st.cfg.screenContext!==false){window.voxaMeetings?.getActiveContext?.().then(x=>{if(x)activeCtx=x}).catch(()=>{})}ui()}else holdSkip=true;return}
  if(l==='SAVED'){log('key released');if(holdSkip||phase!=='rec'){holdSkip=false;return}holdProcess(out)}}
 async function holdProcess(out){phase='busy';ui();const t1=performance.now();
  try{const sz=(await D.fs.stat(out)).size,secs=Math.max(0,(sz-44)/32000);log('recorded '+secs.toFixed(1)+'s');
@@ -878,9 +1007,19 @@ function toWav(chunks,rate){const len=chunks.reduce((a,c)=>a+c.length,0),all=new
  const b=new ArrayBuffer(44+n*2),v=new DataView(b),w=(p,s)=>{for(let i=0;i<s.length;i++)v.setUint8(p+i,s.charCodeAt(i))};
  w(0,'RIFF');v.setUint32(4,36+n*2,true);w(8,'WAVE');w(12,'fmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);v.setUint32(24,16000,true);v.setUint32(28,32000,true);v.setUint16(32,2,true);v.setUint16(34,16,true);w(36,'data');v.setUint32(40,n*2,true);
  new Uint8Array(b,44).set(new Uint8Array(pcm.buffer));return {bytes:new Uint8Array(b),secs:n/16000}}
+function boostWhisperWav(u8){if(!u8||u8.length<=44)return u8;const out=new Uint8Array(u8);const dv=new DataView(out.buffer,out.byteOffset,out.byteLength);const n=Math.floor((out.length-44)/2);if(n<=0)return u8;let sumSq=0,peak=0;for(let i=0;i<n;i++){const v=dv.getInt16(44+i*2,true)/32768;sumSq+=v*v;const a=Math.abs(v);if(a>peak)peak=a}const rms=Math.sqrt(sumSq/n);if(rms<0.0008||rms>=0.065)return u8;const gain=Math.min(8,0.09/rms,peak>0?0.88/peak:8);if(gain<=1.15)return u8;for(let i=0;i<n;i++){const v=dv.getInt16(44+i*2,true)/32768;const b=Math.tanh(v*gain*1.15)/Math.tanh(1.15);dv.setInt16(44+i*2,Math.max(-32768,Math.min(32767,Math.round(b*32767))),true)}return out}
+function inferAppMode(ctx,fallback){if(!ctx||!ctx.processName)return fallback;const p=ctx.processName.toLowerCase(),t=(ctx.windowTitle||'').toLowerCase();
+ if(/^(whatsapp|discord|slack|telegram|signal|ms-teams|teams|msteams)$/.test(p))return 'chat';
+ if(/^(outlook|olk|thunderbird)$/.test(p)||(/\b(gmail|outlook|fastmail|proton mail)\b/.test(t)&&/^(chrome|msedge|brave|firefox|arc|vivaldi)$/.test(p)))return 'email';
+ if(/^(code|cursor|windsurf|t3 code.*|claude.*|chatgpt.*|windowsterminal|wt|powershell|pwsh)$/.test(p)||/\b(claude|chatgpt|github)\b/.test(t))return 'prompt';
+ if(/^(notion|obsidian|onenote|winword)$/.test(p))return 'notes';
+ return fallback}
+function extractContextHint(ctx){if(!ctx||!ctx.windowTitle)return '';return String(ctx.windowTitle).replace(/https?:\/\/\S+/gi,'').replace(/\b[A-Za-z0-9_\-]{24,}\b/g,'').trim().slice(0,120)}
 const wp=p=>isWin()?p.replace(/\//g,'\\'):p;
-async function transcribe(wav){const c=st.cfg;let f=wav.path;if(!f){f=dir+'/rec.wav';await D.fs.writeFile(f,wav.bytes)}
- if(c.engine==='groq'){const hint=st.dict.map(d=>d.to).join(', ').replace(/[^\w ,.\-]/g,'').slice(0,400);
+async function transcribe(wav){const c=st.cfg;let f=wav.path;
+ if(c.whisperMode&&full){try{const rawBytes=wav.bytes||(await D.fs.readFile(f));const boosted=boostWhisperWav(rawBytes instanceof Uint8Array?rawBytes:new Uint8Array(rawBytes));f=dir+'/rec_boost.wav';await D.fs.writeFile(f,boosted)}catch(e){log('whisper boost skipped: '+e.message)}}
+ if(!f){f=dir+'/rec.wav';await D.fs.writeFile(f,wav.bytes)}
+ if(c.engine==='groq'){const ctxWords=c.screenContext!==false?extractContextHint(activeCtx):'';const hint=[st.dict.map(d=>d.to).join(', '),ctxWords].filter(Boolean).join(', ').replace(/[^\w ,.\-]/g,'').slice(0,400);
   const lang=c.lang!=='auto'?` -F "language=${c.lang}"`:'';
   const cmd=`curl -s -S -X POST https://api.groq.com/openai/v1/audio/transcriptions -H "Authorization: Bearer ${c.groqKey}" -F "model=whisper-large-v3-turbo" -F "response_format=text"${lang} -F "prompt=${hint}" -F "file=@${wp(f)}"`;
   const r=await D.childProcess.exec(cmd,{timeout:60000});const out=r.stdout.trim();
@@ -936,12 +1075,18 @@ async function finish(raw,secs,t1){const c=st.cfg;let out;const tf=performance.n
  if(wk.test(raw)){const ins=raw.replace(wk,'');setState('Thinking…');const sel=await grabSelection();
   out=await ai(sel?`You are a writing assistant inside a dictation app. Apply this spoken instruction to the selected text and return ONLY the rewritten text, nothing else.\nInstruction: ${ins}\nSelected text:\n"""${sel}"""`:`You are a writing assistant inside a dictation app. Do what this spoken instruction asks and return ONLY the text to insert at the cursor, nothing else (no preamble, no quotes).\nInstruction: ${ins}`,true);
   if(out==null){phase='idle';ui();toast(c.engine==='groq'?'Command Mode could not reach Groq. Check your key and try again.':'Command Mode needs the Groq engine. Pick it in Settings.');return}}
- else{const vc=voiceCmds(raw);enter=vc.enter;let s=applySnips(applyDict(vc.s));s=s.replace(/(\[\[N[PL]\]\]\s*)+$/,m=>{trail=m.includes('NP')?'\n\n':'\n';return ''});const m=MODES.find(x=>x.id===c.mode);
-  if(c.mode==='raw'||!c.aiClean||(c.mode==='clean'&&words(s)<7&&!NEEDAI.test(s)))out=c.mode==='raw'?s:basic(s);
-  else{setState('Polishing…');const instr=c.mode==='custom'?c.custom:m.p;const terms=st.dict.map(d=>d.to).join(', ');
-   out=await ai(`${instr}\nSpell these terms exactly: ${terms||'(none)'}.\nKeep any URLs or snippet text exactly as written. ${SMART}\nReturn ONLY the final text with no preamble, quotes or explanation.\nDictated text:\n"""${s}"""`,c.mode==='email'||c.mode==='custom');
+ else{const vc=voiceCmds(raw);enter=vc.enter;let s=applySnips(applyDict(vc.s));s=s.replace(/(\[\[N[PL]\]\]\s*)+$/,m=>{trail=m.includes('NP')?'\n\n':'\n';return ''});
+  const effMode=c.appStyleAuto?inferAppMode(activeCtx,c.mode):c.mode;const m=MODES.find(x=>x.id===effMode)||MODES[0];
+  const ctxHint=c.screenContext!==false?extractContextHint(activeCtx):'';
+  if(effMode==='raw'||!c.aiClean||(effMode==='clean'&&words(s)<7&&!NEEDAI.test(s)))out=effMode==='raw'?s:basic(s);
+  else{setState('Polishing…');const instr=effMode==='custom'?c.custom:m.p;const terms=st.dict.map(d=>d.to).join(', ');
+   const ctxLine=ctxHint?`\nActive app/window context (use only for spelling names/filenames accurately, never repeat it): ${ctxHint}`:'';
+   out=await ai(`${instr}\nSpell these terms exactly: ${terms||'(none)'}.${ctxLine}\nKeep any URLs or snippet text exactly as written. ${SMART}\nReturn ONLY the final text with no preamble, quotes or explanation.\nDictated text:\n"""${s}"""`,effMode==='email'||effMode==='custom');
    if(out==null)out=basic(s);out=applyDict(out)}out=fixTokens(out)+trail}
- const h={t:Date.now(),raw,out,words:words(out),rw:words(raw),secs,mode:c.mode};st.hist.unshift(h);st.hist=st.hist.slice(0,500);if(c.engine==='groq'){(st.use=st.use||[]).push({t:h.t,secs});st.use.sort((a,b)=>a.t-b.t)}save();renderRecent();
+ const effSavedMode=c.appStyleAuto?inferAppMode(activeCtx,c.mode):c.mode;
+ const h={t:Date.now(),raw,out,words:words(out),rw:words(raw),secs,mode:effSavedMode,app:activeCtx.processName||''};
+ if(!c.zeroRetention){st.hist.unshift(h);st.hist=st.hist.slice(0,500)}
+ if(c.engine==='groq'){(st.use=st.use||[]).push({t:h.t,secs});st.use.sort((a,b)=>a.t-b.t)}save();renderRecent();
  if(c.autoPaste&&full){setState('Pasting…');const tp=performance.now();const ok=await paste(out);if(ok&&enter&&watcher){try{await watcher.stdin.write('K:enter\n')}catch{}}log('cleanup '+Math.round(tp-tf)+' ms, paste '+Math.round(performance.now()-tp)+' ms'+(t1?', total '+Math.round(performance.now()-t1)+' ms':''));if(c.notify&&ok)D.notification?.show({body:'Pasted '+h.words+' words'}).catch(()=>{})}
  phase='idle';ui();$('#live').textContent=out}
 async function paste(text){if(isWin()){try{const f=dir+'/out.txt';await D.fs.writeFile(f,text,'utf8');
@@ -985,7 +1130,13 @@ $('#manageBtn').onclick=()=>D?.permissions?D.permissions.manage().then(boot2).ca
 $('#openDir').onclick=()=>full?D.shell.openPath(dir).catch(e=>toast(e.message)):toast('Needs desktop access.');
 $('#testPaste').onclick=()=>{if(!full)return toast('Needs desktop access.');toast('Click into another app — pasting in 3 seconds…');setTimeout(()=>paste('Hello from Voxa 👋'),3000)};
 
-window.__voxaBridge={getState:()=>st,save,recordUsage:(secs,t)=>{if(st.cfg.engine==='groq'&&secs>0){(st.use=st.use||[]).push({t:t||Date.now(),secs});st.use.sort((a,b)=>a.t-b.t);save();renderUsage()}}};
+let spRecHandle=null;
+window.__voxaBridge={
+ getState:()=>st,save,
+ recordUsage:(secs,t)=>{if(st.cfg.engine==='groq'&&secs>0){(st.use=st.use||[]).push({t:t||Date.now(),secs});st.use.sort((a,b)=>a.t-b.t);save();renderUsage()}},
+ startScratchpadRec:async()=>{if(spRecHandle)return true;if(!engineOk)throw new Error('Configure a speech engine in Settings first.');spRecHandle=await micStart();return true},
+ stopScratchpadRec:async()=>{if(!spRecHandle)return '';const h=spRecHandle;spRecHandle=null;const w=await h.stop();if(w.secs<0.3)return '';const raw=await transcribe(w);if(!raw)return '';if(st.cfg.engine==='groq'){window.__voxaBridge.recordUsage(w.secs)}const vc=voiceCmds(raw);let s=applySnips(applyDict(vc.s));if(st.cfg.aiClean){const cleaned=await ai(`Clean up this quick voice note into clear, concise text (or bullets if multiple items). Preserve every fact and name. Return ONLY the cleaned note.\nDictated text:\n"""${s}"""`,false);if(cleaned)s=applyDict(cleaned)}return fixTokens(s)}
+};
 (async()=>{await load();bindSettings();showKey();renderChips();renderRows();renderRecent();draw();status();
  const cl=window.claude;if(!cl?.use)return;
  const [d,s,dc]=await Promise.all([cl.use('desktop').catch(()=>null),cl.use('sample').catch(()=>null),cl.use('dictation').catch(()=>null)]);

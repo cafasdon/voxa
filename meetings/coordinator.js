@@ -52,6 +52,9 @@ const {
 } = require('./store');
 const { FloatingMeetingWindow } = require('./floating-window');
 const { CalendarManager } = require('./calendar-manager');
+const { VoiceprintStore } = require('./voiceprints');
+const { MeetingAudioRecorder } = require('./audio-recorder');
+const { TRANSCRIPT_EXTS, AUDIO_EXTS, importTranscriptFile, parsePcmWavTo16kMono, buildMeetingFromParsedTurns } = require('./importer');
 
 class MeetingCoordinator {
   constructor(opts = {}) {
@@ -75,6 +78,10 @@ class MeetingCoordinator {
       meetingBleedSuppress: true,
       meetingAutoSummarize: true,
       meetingOutputLang: 'auto',        // 'auto' | 'en' | 'pt' | 'es' | 'fr' | 'de' | 'original'
+      meetingSummaryTemplate: 'executive',
+      meetingCustomTemplate: '',
+      meetingSaveAudio: false,
+      whisperMode: false,
       meetingRenderDevice: ''
     };
     this.dict = [];
@@ -98,6 +105,12 @@ class MeetingCoordinator {
       onUpdated: payload => this._emitRenderer('calendar_updated', payload),
       onCalendarPrompt: ev => this._onCalendarStartPrompt(ev)
     });
+
+    this.voiceprints = new VoiceprintStore(this.voxaDir);
+    this.scratchpadPath = path.join(this.voxaDir, 'scratchpad.json');
+    this._scratchQueue = Promise.resolve();
+    this._lastCtxAt = 0;
+    this._lastCtx = { processName: '', windowTitle: '' };
 
     this.detectorProc = null;
     this.detectorTracker = new MeetingDetectionTracker();
@@ -170,10 +183,43 @@ class MeetingCoordinator {
 
   init() {
     this._loadConfigFromDisk();
+    this.voiceprints.load();
+    this._deployMcpServerScript();
     this._recoverInterruptedMeetings().catch(() => {});
     this._registerIpc();
     this._syncDetector();
     this.calendars.start();
+  }
+
+  _deployMcpServerScript() {
+    try {
+      const mcpDir = path.join(this.voxaDir, 'mcp');
+      fs.mkdirSync(mcpDir, { recursive: true });
+      const src = path.join(__dirname, 'mcp-server.js');
+      const dst = path.join(mcpDir, 'voxa-mcp.js');
+      const content = fs.readFileSync(src, 'utf8');
+      let existing = '';
+      try { existing = fs.readFileSync(dst, 'utf8'); } catch {}
+      if (existing !== content) fs.writeFileSync(dst, content, 'utf8');
+    } catch {}
+  }
+
+  getMcpConfig() {
+    this._deployMcpServerScript();
+    const scriptPath = path.join(this.voxaDir, 'mcp', 'voxa-mcp.js');
+    const configObj = {
+      mcpServers: {
+        voxa: {
+          command: 'node',
+          args: [scriptPath]
+        }
+      }
+    };
+    return {
+      scriptPath,
+      command: `node "${scriptPath}"`,
+      configJson: JSON.stringify(configObj, null, 2)
+    };
   }
 
   async _recoverInterruptedMeetings() {
@@ -484,10 +530,24 @@ class MeetingCoordinator {
       : (matchedCal?.participants || []);
     const cleanParticipants = [...new Set(rawParticipants.map(p => String(p || '').trim()).filter(Boolean))];
 
-    const diarizer = new MeetingDiarizer({ meName: this.cfg.meetingMeName || 'Me' });
-    const chunker = new DualTrackChunker({
-      bleedSuppression: this.cfg.meetingBleedSuppress !== false
+    const diarizer = new MeetingDiarizer({
+      meName: this.cfg.meetingMeName || 'Me',
+      voiceprintStore: this.voiceprints,
+      participants: cleanParticipants
     });
+    const chunker = new DualTrackChunker({
+      bleedSuppression: this.cfg.meetingBleedSuppress !== false,
+      micThreshold: this.cfg.whisperMode ? 0.0045 : 0.012
+    });
+    let audioRecorder = null;
+    if (this.cfg.meetingSaveAudio) {
+      try {
+        audioRecorder = new MeetingAudioRecorder(path.join(this.store.baseDir, `${id}.wav`));
+        audioRecorder.open();
+      } catch {
+        audioRecorder = null;
+      }
+    }
 
     const meeting = {
       id,
@@ -515,6 +575,7 @@ class MeetingCoordinator {
       meeting,
       diarizer,
       chunker,
+      audioRecorder,
       tcpServer,
       socket: null,
       proc: null,
@@ -541,6 +602,7 @@ class MeetingCoordinator {
       try { session.proc?.kill(); } catch {}
       try { session.socket?.destroy(); } catch {}
       try { session.tcpServer?.close(); } catch {}
+      try { session.audioRecorder?.close(); } catch {}
       if (this.session === session) this.session = null;
       this.floating.hide();
       this.onTrayUpdate(false);
@@ -642,10 +704,14 @@ class MeetingCoordinator {
 
             const rest = headBuf.subarray(nl + 1);
             headBuf = Buffer.alloc(0);
-            if (rest.length && !session.paused) session.chunker.pushStreamBytes(rest);
+            if (rest.length && !session.paused) {
+              session.audioRecorder?.appendStreamBytes(rest);
+              session.chunker.pushStreamBytes(rest);
+            }
             return;
           }
           if (session.paused) return;
+          session.audioRecorder?.appendStreamBytes(data);
           session.chunker.pushStreamBytes(data);
         });
       });
@@ -999,6 +1065,10 @@ class MeetingCoordinator {
         }
         try { session.socket?.destroy(); } catch {}
         try { session.tcpServer?.close(); } catch {}
+        const savedWav = session.audioRecorder ? session.audioRecorder.close() : '';
+        if (savedWav) {
+          session.meeting.audioFile = path.basename(savedWav);
+        }
 
         // Flush any remaining speech tail BEFORE clearing session so _onSpeechChunk accepts it
         session.chunker.flush();
@@ -1153,7 +1223,12 @@ class MeetingCoordinator {
           this._emitRenderer('summarizing', { meetingId });
           try {
             const outputLanguage = this._resolveMeetingTargetLang(latest.segments);
-            const summary = await this.groq.generateSummary({ ...latest, outputLanguage });
+            const summary = await this.groq.generateSummary({
+              ...latest,
+              outputLanguage,
+              template: this.cfg.meetingSummaryTemplate || 'executive',
+              customTemplatePrompt: this.cfg.meetingCustomTemplate || ''
+            });
             try {
               const saved = await this._applyToFreshMeeting(meetingId, fresh => {
                 fresh.summary = summary;
@@ -1274,19 +1349,32 @@ class MeetingCoordinator {
   async renameSpeaker(id, speakerId, newName) {
     const clean = String(newName || '').trim().slice(0, 64);
     if (!clean) throw new Error('Speaker name cannot be empty');
+    let centroidToEnroll = null;
+    let centroidWeight = 2;
     const meeting = await this._applyToFreshMeeting(id, (fresh, activeSess) => {
       if (!fresh.speakers?.[speakerId]) throw new Error('Speaker not found');
       if (activeSess) {
         activeSess.diarizer.renameSpeaker(speakerId, clean, true);
         fresh.speakers = activeSess.diarizer.getSpeakers();
         this._recomputeSpeakerCounts(fresh, activeSess.diarizer);
+        if (fresh.speakers[speakerId].track !== 'mic') {
+          centroidToEnroll = activeSess.diarizer.getCentroid(speakerId);
+          centroidWeight = fresh.speakers[speakerId].centroidWeight || 2;
+        }
       } else {
         fresh.speakers[speakerId].name = clean;
         fresh.speakers[speakerId].customName = true;
+        if (fresh.speakers[speakerId].track !== 'mic' && Array.isArray(fresh.speakers[speakerId].centroid)) {
+          centroidToEnroll = fresh.speakers[speakerId].centroid;
+          centroidWeight = fresh.speakers[speakerId].centroidWeight || 2;
+        }
       }
       return true;
     });
     if (!meeting) throw new Error('Meeting no longer exists');
+    if (centroidToEnroll) {
+      this.voiceprints.enroll(clean, centroidToEnroll, centroidWeight).catch(() => {});
+    }
     this._emitRenderer('speakers_updated', { meetingId: id, speakers: meeting.speakers });
     return meeting;
   }
@@ -1357,6 +1445,12 @@ class MeetingCoordinator {
       return applied.length > 0;
     });
     if (meeting && applied.length) {
+      for (const item of applied) {
+        const sp = meeting.speakers?.[item.speakerId];
+        if (sp && sp.track !== 'mic' && Array.isArray(sp.centroid)) {
+          this.voiceprints.enroll(item.newName, sp.centroid, sp.centroidWeight || 1).catch(() => {});
+        }
+      }
       this._emitRenderer('speakers_updated', { meetingId: id, speakers: meeting.speakers, applied });
     }
     return { meeting, applied };
@@ -1443,10 +1537,11 @@ class MeetingCoordinator {
     return res;
   }
 
-  async generateSummary(id) {
+  async generateSummary(id, opts = {}) {
     const snap = await this._readFreshIfExists(id);
     if (!snap) throw new Error('Meeting not found');
     const wasRecording = Boolean(this.session && this.session.meeting.id === id);
+    const tpl = opts.template || this.cfg.meetingSummaryTemplate || 'executive';
     this._summarizingIds.add(id);
     try {
       const marked = await this._applyToFreshMeeting(id, fresh => { fresh.status = 'summarizing'; return true; });
@@ -1454,7 +1549,12 @@ class MeetingCoordinator {
       this._emitRenderer('summarizing', { meetingId: id });
       try {
         const outputLanguage = this._resolveMeetingTargetLang(marked.segments);
-        const summary = await this.groq.generateSummary({ ...marked, outputLanguage });
+        const summary = await this.groq.generateSummary({
+          ...marked,
+          outputLanguage,
+          template: tpl,
+          customTemplatePrompt: opts.customTemplatePrompt ?? (this.cfg.meetingCustomTemplate || '')
+        });
         const meeting = await this._applyToFreshMeeting(id, (fresh, activeSess) => {
           fresh.summary = summary;
           if (!fresh.hasCustomTitle && summary.suggestedTitle) {
@@ -1515,6 +1615,293 @@ class MeetingCoordinator {
       return true;
     });
     return { entry, meeting };
+  }
+
+  async askAllMeetings(question) {
+    const meetings = await this.store.loadAllMeetings(120);
+    return this.groq.askAllMeetings({
+      question,
+      meetings,
+      outputLanguage: this.cfg.meetingOutputLang && this.cfg.meetingOutputLang !== 'original' && this.cfg.meetingOutputLang !== 'auto'
+        ? this.cfg.meetingOutputLang
+        : ''
+    });
+  }
+
+  async catchUpMeeting(id, windowSec = 300) {
+    const targetId = id || this.session?.meeting?.id;
+    if (!targetId) throw new Error('No meeting selected or active.');
+    const snap = await this._readFreshIfExists(targetId);
+    if (!snap) throw new Error('Meeting not found');
+    return this.groq.catchUpMeeting({
+      title: snap.title,
+      segments: snap.segments,
+      speakers: snap.speakers,
+      windowSec,
+      outputLanguage: this._resolveMeetingTargetLang(snap.segments)
+    });
+  }
+
+  async draftFollowUpEmail(id) {
+    const snap = await this._readFreshIfExists(id);
+    if (!snap) throw new Error('Meeting not found');
+    return this.groq.draftFollowUpEmail({
+      title: snap.title,
+      createdAt: snap.createdAt,
+      participants: snap.participants,
+      summary: snap.summary,
+      notes: snap.notes,
+      segments: snap.segments,
+      speakers: snap.speakers,
+      outputLanguage: this._resolveMeetingTargetLang(snap.segments)
+    });
+  }
+
+  async getPreMeetingBrief(eventObj) {
+    if (!eventObj || typeof eventObj !== 'object') throw new Error('Calendar event required.');
+    const related = await this.store.findRelatedMeetings({
+      title: eventObj.title || '',
+      participants: eventObj.participants || [],
+      limit: 5
+    });
+    const openActionItems = [];
+    for (const m of related) {
+      const acts = m.summary?.actionItems || [];
+      for (let i = 0; i < acts.length; i++) {
+        if (!acts[i].done) {
+          openActionItems.push({
+            meetingId: m.id,
+            meetingTitle: m.title,
+            index: i,
+            owner: acts[i].owner || 'Unassigned',
+            task: acts[i].task,
+            due: acts[i].due || ''
+          });
+        }
+      }
+    }
+    let brief = '';
+    let aiError = '';
+    if (related.length > 0 && this._canUseGroq()) {
+      try {
+        const res = await this.groq.generatePreMeetingBrief({
+          event: eventObj,
+          relatedMeetings: related,
+          outputLanguage: this.cfg.meetingOutputLang && this.cfg.meetingOutputLang !== 'original' && this.cfg.meetingOutputLang !== 'auto'
+            ? this.cfg.meetingOutputLang
+            : 'en'
+        });
+        brief = res.brief;
+      } catch (err) {
+        aiError = err.message;
+      }
+    }
+    return {
+      eventTitle: eventObj.title,
+      participants: eventObj.participants || [],
+      related: related.map(m => ({ id: m.id, title: m.title, createdAt: m.createdAt, overview: m.summary?.overview || '' })),
+      openActionItems,
+      brief,
+      aiError
+    };
+  }
+
+  async importMeetingFromDialog() {
+    const win = this.getMainWindow();
+    const res = await dialog.showOpenDialog(win || undefined, {
+      title: 'Import Recording or Transcript',
+      properties: ['openFile'],
+      filters: [
+        { name: 'Recordings & Transcripts', extensions: ['vtt', 'srt', 'txt', 'md', 'wav', 'mp3', 'm4a', 'ogg', 'flac', 'webm'] },
+        { name: 'Transcripts (VTT, SRT, TXT)', extensions: ['vtt', 'srt', 'txt', 'md'] },
+        { name: 'Audio Files (WAV, MP3, M4A, OGG)', extensions: ['wav', 'mp3', 'm4a', 'ogg', 'flac', 'webm'] }
+      ]
+    });
+    if (res.canceled || !res.filePaths?.[0]) return { canceled: true };
+    const meeting = await this.importMeetingFile(res.filePaths[0]);
+    return { canceled: false, meeting };
+  }
+
+  async importMeetingFile(filePath) {
+    const ext = path.extname(filePath).toLowerCase();
+    const now = new Date();
+    const id = createMeetingId(now);
+    const meName = this.cfg.meetingMeName || 'Me';
+
+    let base;
+    if (TRANSCRIPT_EXTS.has(ext)) {
+      base = await importTranscriptFile(filePath, { meName });
+    } else if (AUDIO_EXTS.has(ext)) {
+      const buf = await fs.promises.readFile(filePath);
+      const baseTitle = path.basename(filePath, ext).replace(/[_-]+/g, ' ').trim() || 'Imported Recording';
+      const turns = [];
+      let totalDur = 0;
+
+      if (ext === '.wav' && (buf.length > 20 * 1024 * 1024 || (this.cfg.engine || 'groq') === 'local')) {
+        const pcm = parsePcmWavTo16kMono(buf);
+        if (!pcm) throw new Error('WAV file must be uncompressed 16-bit PCM to chunk/transcribe.');
+        const CHUNK_SAMPLES = 16000 * 60 * 6; // 6-minute chunks (~11.5 MB each)
+        let offset = 0;
+        let idx = 0;
+        while (offset < pcm.length) {
+          const slice = pcm.subarray(offset, Math.min(pcm.length, offset + CHUNK_SAMPLES));
+          const startOff = offset / 16000;
+          this._emitStatus(`Transcribing imported audio part ${++idx}…`);
+          const tr = await this.groq.transcribeChunk({ id: `imp_${idx}`, pcm: slice, durationSec: slice.length / 16000, rms: 0.08 });
+          for (const s of tr.segments || []) {
+            turns.push({ speaker: 'Speaker 1', startSec: startOff + s.start, endSec: startOff + s.end, text: s.text });
+          }
+          offset += CHUNK_SAMPLES;
+        }
+        totalDur = pcm.length / 16000;
+      } else {
+        if (buf.length > 24.5 * 1024 * 1024) {
+          throw new Error('Compressed audio file exceeds Groq 25 MB limit. Convert to 16-bit WAV for automatic chunked import.');
+        }
+        this._emitStatus(`Transcribing ${path.basename(filePath)}…`);
+        const tr = await this.groq.transcribeAudioFileBuffer(buf, path.basename(filePath));
+        totalDur = tr.duration || 0;
+        for (const s of tr.segments || []) {
+          turns.push({ speaker: 'Speaker 1', startSec: s.start, endSec: s.end, text: s.text });
+        }
+      }
+      if (!turns.length) throw new Error('No speech was detected in the imported audio file.');
+      base = buildMeetingFromParsedTurns(turns, { title: baseTitle, meName, sourceExt: ext.slice(1) });
+      if (totalDur > base.durationSec) base.durationSec = Math.round(totalDur);
+    } else {
+      throw new Error(`Unsupported file type "${ext}".`);
+    }
+
+    const meeting = {
+      id,
+      title: base.title,
+      hasCustomTitle: true,
+      app: base.app,
+      createdAt: now.getTime(),
+      endedAt: now.getTime(),
+      durationSec: base.durationSec,
+      status: 'ready',
+      participants: Object.values(base.speakers).filter(s => s.id !== 'me' && s.customName).map(s => s.name),
+      speakers: base.speakers,
+      segments: base.segments,
+      notes: '',
+      summary: null,
+      qa: []
+    };
+    await this._runMeetingOp(id, () => this.store.saveMeeting(meeting));
+    this._emitStatus('');
+    this._emitRenderer('meeting_updated', { meeting });
+    return meeting;
+  }
+
+  getMeetingAudioPath(id) {
+    if (!/^[a-zA-Z0-9_-]{4,80}$/.test(String(id || ''))) return null;
+    const fp = path.join(this.store.baseDir, `${id}.wav`);
+    return fs.existsSync(fp) ? fp : null;
+  }
+
+  /* ---------- Voice Scratchpad (~/.voxa/scratchpad.json) ---------- */
+
+  async _readScratchpad() {
+    try {
+      const raw = await fs.promises.readFile(this.scratchpadPath, 'utf8');
+      const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  _writeScratchpad(notes) {
+    const body = JSON.stringify(notes, null, 2);
+    const run = async () => {
+      await fs.promises.mkdir(path.dirname(this.scratchpadPath), { recursive: true });
+      const tmp = `${this.scratchpadPath}.tmp.${process.pid}.${Date.now()}`;
+      try {
+        await fs.promises.writeFile(tmp, body, 'utf8');
+        await fs.promises.rename(tmp, this.scratchpadPath).catch(async () => {
+          await fs.promises.writeFile(this.scratchpadPath, body, 'utf8');
+          await fs.promises.unlink(tmp).catch(() => {});
+        });
+      } catch (err) {
+        await fs.promises.unlink(tmp).catch(() => {});
+        throw err;
+      }
+    };
+    const next = this._scratchQueue.then(run, run);
+    this._scratchQueue = next.catch(() => {});
+    return next;
+  }
+
+  async listScratchpad(query = '') {
+    const notes = await this._readScratchpad();
+    const q = String(query || '').trim().toLowerCase();
+    if (!q) return notes;
+    return notes.filter(n => `${n.title || ''} ${n.text || ''}`.toLowerCase().includes(q));
+  }
+
+  async addScratchpadNote({ title = '', text = '' } = {}) {
+    const cleanText = String(text || '').trim();
+    if (!cleanText) throw new Error('Note text cannot be empty.');
+    const notes = await this._readScratchpad();
+    const note = {
+      id: `note_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+      title: String(title || '').trim().slice(0, 100) || cleanText.split(/[\n.!?]/)[0].trim().slice(0, 60) || 'Voice Note',
+      text: cleanText,
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    };
+    notes.unshift(note);
+    await this._writeScratchpad(notes);
+    return note;
+  }
+
+  async updateScratchpadNote(id, patch = {}) {
+    const notes = await this._readScratchpad();
+    const note = notes.find(n => n.id === id);
+    if (!note) throw new Error('Scratchpad note not found');
+    if (typeof patch.title === 'string') note.title = patch.title.trim().slice(0, 100) || note.title;
+    if (typeof patch.text === 'string') note.text = patch.text;
+    note.updatedAt = Date.now();
+    await this._writeScratchpad(notes);
+    return note;
+  }
+
+  async deleteScratchpadNote(id) {
+    const notes = await this._readScratchpad();
+    const next = notes.filter(n => n.id !== id);
+    await this._writeScratchpad(next);
+    return true;
+  }
+
+  /* ---------- Active Foreground App & Window Context (Per-App Auto Style + IDE Context) ---------- */
+
+  async getActiveWindowContext() {
+    if (process.platform !== 'win32') return { processName: '', windowTitle: '' };
+    if (Date.now() - this._lastCtxAt < 400) return this._lastCtx;
+    const scriptPath = this._ensureHelperScript('context-helper.ps1');
+    return new Promise(resolve => {
+      cp.execFile(
+        'powershell',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+        { timeout: 2500, windowsHide: true },
+        (err, stdout) => {
+          if (err) return resolve(this._lastCtx);
+          const line = String(stdout || '').trim().split(/\r?\n/).find(l => l.startsWith('{'));
+          if (line) {
+            try {
+              const parsed = JSON.parse(line);
+              this._lastCtx = {
+                processName: String(parsed.processName || '').trim(),
+                windowTitle: String(parsed.windowTitle || '').trim().slice(0, 180)
+              };
+              this._lastCtxAt = Date.now();
+            } catch {}
+          }
+          resolve(this._lastCtx);
+        }
+      );
+    });
   }
 
   async exportMarkdownText(id, mode = 'full') {
@@ -1588,6 +1975,9 @@ class MeetingCoordinator {
     });
     if (this.session) {
       this.session.chunker.setBleedSuppression(this.cfg.meetingBleedSuppress !== false);
+      if (this.session.chunker.micVad) {
+        this.session.chunker.micVad.baseThreshold = this.cfg.whisperMode ? 0.0045 : 0.012;
+      }
       if (this.cfg.meetingMeName && !this.session.meeting.speakers.me.customName) {
         this.session.diarizer.renameSpeaker('me', this.cfg.meetingMeName, false);
         this.session.meeting.speakers = this.session.diarizer.getSpeakers();
@@ -1627,9 +2017,24 @@ class MeetingCoordinator {
     ipcMain.handle('meetings.mergeSpeakers', (_, id, srcId, dstId) => this.mergeSpeakers(id, srcId, dstId));
     ipcMain.handle('meetings.identifySpeakers', (_, id) => this.identifySpeakers(id));
     ipcMain.handle('meetings.unifyLanguage', (_, id, lang) => this.unifyMeetingLanguage(id, lang));
-    ipcMain.handle('meetings.summarize', (_, id) => this.generateSummary(id));
+    ipcMain.handle('meetings.summarize', (_, id, opts) => this.generateSummary(id, opts || {}));
     ipcMain.handle('meetings.toggleAction', (_, id, idx, done) => this.toggleActionItem(id, idx, done));
+    ipcMain.handle('meetings.listActionItems', (_, opts) => this.store.listAllActionItems(opts || {}));
     ipcMain.handle('meetings.ask', (_, id, q) => this.askMeeting(id, q));
+    ipcMain.handle('meetings.askAll', (_, q) => this.askAllMeetings(q));
+    ipcMain.handle('meetings.catchUp', (_, id, winSec) => this.catchUpMeeting(id, winSec));
+    ipcMain.handle('meetings.draftEmail', (_, id) => this.draftFollowUpEmail(id));
+    ipcMain.handle('meetings.preBrief', (_, ev) => this.getPreMeetingBrief(ev));
+    ipcMain.handle('meetings.importDialog', () => this.importMeetingFromDialog());
+    ipcMain.handle('meetings.getAudioPath', (_, id) => this.getMeetingAudioPath(id));
+    ipcMain.handle('meetings.listVoiceprints', () => this.voiceprints.listProfiles());
+    ipcMain.handle('meetings.deleteVoiceprint', (_, vpId) => this.voiceprints.deleteProfile(vpId));
+    ipcMain.handle('meetings.getMcpConfig', () => this.getMcpConfig());
+    ipcMain.handle('meetings.getActiveContext', () => this.getActiveWindowContext());
+    ipcMain.handle('meetings.scratchpad.list', (_, q) => this.listScratchpad(q || ''));
+    ipcMain.handle('meetings.scratchpad.add', (_, p) => this.addScratchpadNote(p));
+    ipcMain.handle('meetings.scratchpad.update', (_, id, p) => this.updateScratchpadNote(id, p));
+    ipcMain.handle('meetings.scratchpad.delete', (_, id) => this.deleteScratchpadNote(id));
     ipcMain.handle('meetings.exportText', (_, id, mode) => this.exportMarkdownText(id, mode));
     ipcMain.handle('meetings.exportFile', (_, id) => this.exportMarkdownFile(id));
 
@@ -1656,6 +2061,10 @@ class MeetingCoordinator {
       try { this.session.proc?.kill(); } catch {}
       try { this.session.socket?.destroy(); } catch {}
       try { this.session.tcpServer?.close(); } catch {}
+      try {
+        const savedWav = this.session.audioRecorder?.close();
+        if (savedWav) this.session.meeting.audioFile = path.basename(savedWav);
+      } catch {}
       // Best-effort synchronous save of in-progress meeting + index on app quit
       try {
         const { summarizeForIndex } = require('./store');

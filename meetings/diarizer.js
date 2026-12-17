@@ -30,6 +30,8 @@ class MeetingDiarizer {
     this.maxRemoteSpeakers = opts.maxRemoteSpeakers || 10;
     this.sameSpeakerThreshold = opts.sameSpeakerThreshold ?? 0.74;
     this.continuityThreshold = opts.continuityThreshold ?? 0.66;
+    this.voiceprintStore = opts.voiceprintStore || null;
+    this.participants = Array.isArray(opts.participants) ? opts.participants.slice() : [];
     this.speakers = {
       me: {
         id: 'me',
@@ -49,9 +51,40 @@ class MeetingDiarizer {
   getSpeakers() {
     const out = {};
     for (const [id, sp] of Object.entries(this.speakers)) {
-      out[id] = { ...sp };
+      const c = this._centroids.get(id);
+      out[id] = {
+        ...sp,
+        ...(c ? { centroid: Array.from(c.vec, v => Number(v.toFixed(5))), centroidWeight: Number(c.weight.toFixed(2)) } : {})
+      };
     }
     return out;
+  }
+
+  getCentroid(speakerId) {
+    const c = this._centroids.get(speakerId);
+    if (!c || !c.vec) return null;
+    return Array.from(c.vec, v => Number(v.toFixed(5)));
+  }
+
+  _tryMatchVoiceprint(speakerId) {
+    if (!this.voiceprintStore) return;
+    const sp = this.speakers[speakerId];
+    if (!sp || sp.track === 'mic' || sp.customName || sp.matchedVoiceprint) return;
+    const c = this._centroids.get(speakerId);
+    if (!c || !c.vec) return;
+    const used = new Set(
+      Object.values(this.speakers)
+        .filter(s => s.id !== speakerId && !/^speaker\s*\d+$/i.test(s.name))
+        .map(s => s.name.toLowerCase())
+    );
+    const match = this.voiceprintStore.matchCentroid(Array.from(c.vec), {
+      participants: this.participants,
+      excludeNames: used
+    });
+    if (match) {
+      sp.name = match.name;
+      sp.matchedVoiceprint = true;
+    }
   }
 
   /**
@@ -259,6 +292,7 @@ class MeetingDiarizer {
     };
     if (vec) {
       this._centroids.set(id, { vec: new Float32Array(vec), weight: Math.max(0.5, durationSec) });
+      this._tryMatchVoiceprint(id);
     }
     return id;
   }
@@ -268,6 +302,7 @@ class MeetingDiarizer {
     const existing = this._centroids.get(id);
     if (!existing) {
       this._centroids.set(id, { vec: new Float32Array(vec), weight: w });
+      this._tryMatchVoiceprint(id);
       return;
     }
     const alpha = Math.max(0.08, Math.min(0.5, w / (existing.weight + w)));
@@ -279,6 +314,7 @@ class MeetingDiarizer {
     const norm = Math.sqrt(normSq) || 1;
     for (let i = 0; i < existing.vec.length; i++) existing.vec[i] /= norm;
     existing.weight += w;
+    this._tryMatchVoiceprint(id);
   }
 }
 

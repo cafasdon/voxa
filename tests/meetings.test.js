@@ -854,6 +854,7 @@ test('Final review regressions: UI config sync, 2-click delete, stopped error la
         contains: c => classes.has(c)
       },
       setAttribute() {},
+      removeAttribute() {},
       appendChild() {},
       focus() {},
       select() {},

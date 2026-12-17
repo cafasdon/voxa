@@ -791,9 +791,27 @@ class CalendarManager {
   }
 
   _emitUpdate() {
+    const upcoming = this.getUpcomingEvents();
+    // Write a non-secret public upcoming cache for the read-only Local MCP server
+    const cachePath = path.join(this.voxaDir, 'upcoming-cache.json');
+    const safeCache = JSON.stringify({
+      updatedAt: new Date().toISOString(),
+      events: upcoming.map(ev => ({
+        title: ev.title,
+        start: new Date(ev.startMs).toISOString(),
+        end: new Date(ev.endMs).toISOString(),
+        allDay: Boolean(ev.allDay),
+        app: ev.appHint || '',
+        account: ev.accountLabel || '',
+        participants: ev.participants || []
+      }))
+    }, null, 2);
+    fs.promises.mkdir(this.voxaDir, { recursive: true })
+      .then(() => fs.promises.writeFile(cachePath, safeCache, 'utf8'))
+      .catch(() => {});
     this.onUpdated({
       accounts: this.listAccounts(),
-      upcoming: this.getUpcomingEvents()
+      upcoming
     });
   }
 }

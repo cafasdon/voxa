@@ -272,13 +272,86 @@ class MeetingStore {
 
   async deleteMeeting(id) {
     const fp = this._meetingPath(id);
-    await this._enqueueWrite(id, () => fs.promises.rm(fp, { force: true }));
+    const wavPath = path.join(this.baseDir, `${id}.wav`);
+    await this._enqueueWrite(id, async () => {
+      await fs.promises.rm(fp, { force: true });
+      await fs.promises.rm(wavPath, { force: true }).catch(() => {});
+    });
     await this._enqueueWrite('__index__', async () => {
       const idx = await this._loadIndexOrScan();
       const filtered = idx.filter(x => x.id !== id);
       await this._atomicWriteJson(this.indexPath, filtered);
     });
     return true;
+  }
+
+  async loadAllMeetings(limit = 120) {
+    const idx = await this.readIndex();
+    const out = [];
+    for (const entry of idx.slice(0, limit)) {
+      try {
+        out.push(await this.getMeeting(entry.id));
+      } catch {}
+    }
+    return out;
+  }
+
+  async listAllActionItems({ onlyOpen = false } = {}) {
+    const meetings = await this.loadAllMeetings(200);
+    const items = [];
+    for (const m of meetings) {
+      const acts = m.summary?.actionItems || [];
+      for (let i = 0; i < acts.length; i++) {
+        const a = acts[i];
+        if (onlyOpen && a.done) continue;
+        items.push({
+          meetingId: m.id,
+          meetingTitle: m.title || 'Untitled Meeting',
+          createdAt: m.createdAt || 0,
+          index: i,
+          owner: a.owner || 'Unassigned',
+          task: a.task || '',
+          due: a.due || '',
+          done: Boolean(a.done)
+        });
+      }
+    }
+    items.sort((a, b) => {
+      if (a.done !== b.done) return a.done ? 1 : -1;
+      return (b.createdAt || 0) - (a.createdAt || 0);
+    });
+    return items;
+  }
+
+  async findRelatedMeetings({ title = '', participants = [], limit = 5 } = {}) {
+    const meetings = await this.loadAllMeetings(120);
+    const partTokens = (participants || [])
+      .map(p => String(p || '').trim().toLowerCase())
+      .filter(p => p.length >= 2);
+    const titleWords = String(title || '')
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+      .split(/\s+/)
+      .filter(w => w.length >= 3 && !['meeting', 'sync', 'call', 'weekly', 'daily', 'check', 'chat', 'with'].includes(w));
+
+    const scored = [];
+    for (const m of meetings) {
+      let score = 0;
+      const mParts = [
+        ...(m.participants || []),
+        ...Object.values(m.speakers || {}).map(s => s.name)
+      ].map(s => String(s || '').toLowerCase());
+      for (const pt of partTokens) {
+        if (mParts.some(mp => mp === pt || mp.includes(pt) || pt.includes(mp))) score += 5;
+      }
+      const mTitle = String(m.title || '').toLowerCase();
+      for (const tw of titleWords) {
+        if (mTitle.includes(tw)) score += 3;
+      }
+      if (score > 0) scored.push({ meeting: m, score });
+    }
+    scored.sort((a, b) => b.score - a.score || (b.meeting.createdAt || 0) - (a.meeting.createdAt || 0));
+    return scored.slice(0, limit).map(x => x.meeting);
   }
 
   async listMeetings(query = '') {

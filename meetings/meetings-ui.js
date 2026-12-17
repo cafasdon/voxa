@@ -45,7 +45,15 @@
     calAccounts: [],
     upcoming: [],
     calBusy: false,
-    calConfirmRemoveId: null
+    calConfirmRemoveId: null,
+    mview: 'meetings',
+    askAllTurns: [],
+    askAllBusy: false,
+    globalActions: [],
+    voiceprints: [],
+    scratchNotes: [],
+    spRecording: false,
+    mcpConfig: null
   };
 
   let notesSaveTimer = null;
@@ -365,6 +373,7 @@
     if (!m) {
       hero.style.display = 'grid';
       detail.style.display = 'none';
+      syncMeetingAudioPlayer(null);
       return false;
     }
     hero.style.display = 'none';
@@ -620,6 +629,14 @@
   }
 
   function jumpToTimestamp(targetSec) {
+    // Sync optional saved meeting audio player if present
+    const audioEl = $('#mtgAudioEl');
+    if (audioEl && audioEl.src && Number.isFinite(targetSec) && targetSec >= 0) {
+      try {
+        audioEl.currentTime = targetSec;
+        audioEl.play?.().catch?.(() => {});
+      } catch {}
+    }
     const feed = $('#mtgTranscriptFeed');
     if (!feed || !Number.isFinite(targetSec) || targetSec < 0) return;
     // Clear filters if needed so timestamp is visible
@@ -690,6 +707,9 @@
       resetMeetingViewState();
       renderList();
       renderDetailShell();
+      syncMeetingAudioPlayer(m);
+      const emailBox = $('#mtgEmailBox');
+      if (emailBox) emailBox.style.display = 'none';
     } catch (err) {
       if (seq === openSeq) {
         state.selectedId = state.meeting?.id || null;
@@ -795,6 +815,9 @@
       meetingBleedSuppress: true,
       meetingAutoSummarize: true,
       meetingOutputLang: 'auto',
+      meetingSummaryTemplate: 'executive',
+      meetingCustomTemplate: '',
+      meetingSaveAudio: false,
       meetingRenderDevice: ''
     };
     for (const [k, v] of Object.entries(defaults)) {
@@ -805,19 +828,22 @@
       const el = $(sel);
       if (el) el.value = cfg[key] ?? '';
     };
-    const syncChk = (sel, key) => {
+    const syncChk = (sel, key, defVal = true) => {
       const el = $(sel);
-      if (el) el.checked = cfg[key] !== false;
+      if (el) el.checked = defVal ? cfg[key] !== false : Boolean(cfg[key]);
     };
 
     syncVal('#mtgDetect', 'meetingDetect');
     syncVal('#mtgMeName', 'meetingMeName');
     syncVal('#mtgRenderSel', 'meetingRenderDevice');
     syncVal('#mtgOutLang', 'meetingOutputLang');
-    syncChk('#mtgFloat', 'meetingFloat');
-    syncChk('#mtgHideShare', 'meetingHideFromShare');
-    syncChk('#mtgBleed', 'meetingBleedSuppress');
-    syncChk('#mtgAutoSum', 'meetingAutoSummarize');
+    syncVal('#mtgSumTpl', 'meetingSummaryTemplate');
+    syncVal('#mtgCustomTpl', 'meetingCustomTemplate');
+    syncChk('#mtgFloat', 'meetingFloat', true);
+    syncChk('#mtgHideShare', 'meetingHideFromShare', true);
+    syncChk('#mtgBleed', 'meetingBleedSuppress', true);
+    syncChk('#mtgAutoSum', 'meetingAutoSummarize', true);
+    syncChk('#mtgSaveAudio', 'meetingSaveAudio', false);
 
     if (!settingsBound) {
       settingsBound = true;
@@ -844,10 +870,13 @@
       bindVal('#mtgMeName', 'meetingMeName');
       bindVal('#mtgRenderSel', 'meetingRenderDevice');
       bindVal('#mtgOutLang', 'meetingOutputLang');
+      bindVal('#mtgSumTpl', 'meetingSummaryTemplate');
+      bindVal('#mtgCustomTpl', 'meetingCustomTemplate');
       bindChk('#mtgFloat', 'meetingFloat');
       bindChk('#mtgHideShare', 'meetingHideFromShare');
       bindChk('#mtgBleed', 'meetingBleedSuppress');
       bindChk('#mtgAutoSum', 'meetingAutoSummarize');
+      bindChk('#mtgSaveAudio', 'meetingSaveAudio');
 
       const refBtn = $('#mtgDevRef');
       if (refBtn) refBtn.onclick = () => loadAudioDevicesForSettings(true);
@@ -872,6 +901,12 @@
       if (isMeetings) {
         refreshList();
         renderTopControls();
+        if (state.mview === 'actions') refreshGlobalActions();
+      } else if (btn.dataset.v === 'scratchpad') {
+        refreshScratchpad();
+      } else if (btn.dataset.v === 'settings') {
+        refreshVoiceprints();
+        refreshMcpCard();
       }
     });
 
@@ -1116,7 +1151,8 @@
       state.leftTab = 'summary';
       renderLeftPane();
       try {
-        const updated = await api.summarize(targetId);
+        const tpl = $('#mtgSumTpl')?.value || 'executive';
+        const updated = await api.summarize(targetId, { template: tpl });
         if (updated && state.selectedId === targetId) state.meeting = updated;
         await refreshList();
       } catch (err) {
@@ -1526,6 +1562,7 @@
           renderSpeakerBar();
           renderTranscript();
         }
+        refreshVoiceprints();
         return;
       }
 
@@ -1560,6 +1597,7 @@
             state.meeting = ev.meeting;
             if (ev.meeting.summary) state.leftTab = 'summary';
             renderDetailShell();
+            syncMeetingAudioPlayer(ev.meeting);
           }
         }
         if (ev.error) {
@@ -1656,6 +1694,7 @@
           <div class="mtg-up-acts">
             ${joinBtn}
             <button type="button" class="mtg-btn sm" data-up-rec="${esc(ev.id)}">● Record</button>
+            <button type="button" class="mtg-btn sm" data-up-brief="${esc(ev.id)}" title="Pre-meeting brief from related past meetings">📋 Brief</button>
           </div>
         </div>`;
     }).join('');
@@ -1762,6 +1801,12 @@
     const upList = $('#mtgUpcomingList');
     if (upList) {
       upList.addEventListener('click', async e => {
+        const briefBtn = e.target.closest('[data-up-brief]');
+        if (briefBtn) {
+          const ev = state.upcoming.find(x => x.id === briefBtn.dataset.upBrief);
+          if (ev) openPreMeetingBrief(ev);
+          return;
+        }
         const recBtn = e.target.closest('[data-up-rec]');
         const joinBtn = e.target.closest('[data-up-join]');
         const targetId = recBtn?.dataset.upRec || joinBtn?.dataset.upJoin;
@@ -1984,6 +2029,7 @@
   async function init() {
     wireDomEvents();
     wireCalendarEvents();
+    wireWisprExtras();
     subscribeEvents();
 
     window.__voxaOnConfigLoaded = () => {
@@ -2003,6 +2049,9 @@
     renderTopControls();
     await refreshList();
     refreshCalendars();
+    refreshVoiceprints();
+    refreshMcpCard();
+    refreshScratchpad();
     if (state.active.active && state.active.meetingId) {
       await openMeeting(state.active.meetingId);
     } else if (state.list.length > 0) {
@@ -2019,6 +2068,436 @@
         if (el) el.textContent = fmtTime(state.active.elapsedSec);
       }
     }, 1000);
+  }
+
+  /* ---------- Cross-Meeting Ask, Global Actions, Catch-Up, Pre-Brief, Audio, Import, Voiceprints, Scratchpad, MCP ---------- */
+
+  async function syncMeetingAudioPlayer(m) {
+    const bar = $('#mtgAudioBar');
+    const el = $('#mtgAudioEl');
+    if (!bar || !el) return;
+    if (!m || !m.audioFile || !api.getAudioPath) {
+      bar.style.display = 'none';
+      if (typeof el.removeAttribute === 'function') el.removeAttribute('src');
+      else el.src = '';
+      return;
+    }
+    try {
+      const fp = await api.getAudioPath(m.id);
+      if (fp && state.selectedId === m.id) {
+        el.src = 'file:///' + fp.replace(/\\/g, '/');
+        bar.style.display = 'block';
+      } else {
+        bar.style.display = 'none';
+      }
+    } catch {
+      bar.style.display = 'none';
+    }
+  }
+
+  function switchMeetingView(view) {
+    state.mview = view;
+    document.querySelectorAll('.mtg-mode-tab').forEach(btn => {
+      const on = btn.dataset.mview === view;
+      btn.classList.toggle('on', on);
+      btn.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    const grid = $('#mtgMainGrid');
+    const askAll = $('#mtgAskAllView');
+    const acts = $('#mtgActionsView');
+    if (grid) grid.style.display = view === 'meetings' ? 'grid' : 'none';
+    if (askAll) askAll.style.display = view === 'askall' ? 'grid' : 'none';
+    if (acts) acts.style.display = view === 'actions' ? 'grid' : 'none';
+    if (view === 'actions') refreshGlobalActions();
+    if (view === 'askall') renderAskAll();
+  }
+
+  function renderAskAll() {
+    const list = $('#mtgAskAllList');
+    if (!list) return;
+    if (!state.askAllTurns.length) {
+      list.innerHTML = '<div class="empty">Ask any question across your entire meeting history — summaries, decisions, notes, and transcripts.</div>';
+      return;
+    }
+    list.innerHTML = state.askAllTurns.map(t => {
+      const srcs = (t.sources || []).length
+        ? `<div class="mtg-gact-meta" style="margin-top:6px"><span>Sources:</span>${t.sources.map(s => `<button type="button" class="mtg-src-link" data-jump-mtg="${esc(s.id)}">${esc(s.title)}</button>`).join('')}</div>`
+        : '';
+      return `
+        <div class="mtg-qa-turn">
+          <div class="mtg-qa-q">${esc(t.q)}</div>
+          <div class="mtg-qa-a">${formatQaAnswer(t.a)}${srcs}</div>
+        </div>`;
+    }).join('');
+    list.scrollTop = list.scrollHeight;
+  }
+
+  async function refreshGlobalActions() {
+    if (!api.listActionItems) return;
+    const onlyOpen = Boolean($('#mtgActOnlyOpen')?.checked);
+    try {
+      state.globalActions = await api.listActionItems({ onlyOpen });
+    } catch {
+      state.globalActions = [];
+    }
+    const box = $('#mtgGlobalActionsList');
+    if (!box) return;
+    if (!state.globalActions.length) {
+      box.innerHTML = `<div class="empty">${onlyOpen ? 'No open action items across your meetings.' : 'No action items extracted yet.'}</div>`;
+      return;
+    }
+    box.innerHTML = state.globalActions.map(a => `
+      <div class="mtg-gact-row ${a.done ? 'done' : ''}">
+        <input type="checkbox" data-gact-mid="${esc(a.meetingId)}" data-gact-idx="${a.index}" ${a.done ? 'checked' : ''} aria-label="${esc(a.task)}">
+        <div class="mtg-gact-main">
+          <div>${a.owner && a.owner !== 'Unassigned' ? `<span class="mtg-owner">${esc(a.owner)}</span> ` : ''}${esc(a.task)}${a.due ? ` <span class="mtg-due">(${esc(a.due)})</span>` : ''}</div>
+          <div class="mtg-gact-meta">
+            <button type="button" class="mtg-src-link" data-jump-mtg="${esc(a.meetingId)}">${esc(a.meetingTitle)}</button>
+            <span>${esc(fmtDateShort(a.createdAt))}</span>
+          </div>
+        </div>
+      </div>`).join('');
+  }
+
+  async function openPreMeetingBrief(ev) {
+    if (!api.preBrief) return;
+    const box = $('#mtgBriefBox');
+    const titleEl = $('#mtgBriefTitle');
+    const bodyEl = $('#mtgBriefBody');
+    if (!box || !bodyEl) return;
+    if (titleEl) titleEl.textContent = `📋 Pre-Meeting Brief · ${ev.title}`;
+    bodyEl.innerHTML = '<span class="mute">Preparing brief from related past meetings…</span>';
+    box.style.display = 'grid';
+    try {
+      const res = await api.preBrief(ev);
+      let html = '';
+      if (res.brief) {
+        html += `<div style="margin-bottom:10px">${formatQaAnswer(res.brief)}</div>`;
+      } else if (res.aiError) {
+        html += `<div class="mtg-err-box" style="margin-bottom:8px">${esc(res.aiError)}</div>`;
+      }
+      if (res.openActionItems?.length) {
+        html += `<div style="margin-bottom:8px"><strong>Open action items with these attendees:</strong><ul style="margin:4px 0 0;padding-left:18px">${res.openActionItems.map(a => `<li>${esc(a.owner)}: ${esc(a.task)} <button type="button" class="mtg-src-link" data-jump-mtg="${esc(a.meetingId)}">${esc(a.meetingTitle)}</button></li>`).join('')}</ul></div>`;
+      }
+      if (res.related?.length) {
+        html += `<div><strong>Related past meetings:</strong> ${res.related.map(r => `<button type="button" class="mtg-src-link" data-jump-mtg="${esc(r.id)}">${esc(r.title)}</button>`).join(' ')}</div>`;
+      }
+      bodyEl.innerHTML = html || '<span class="mute">No prior meetings with these attendees or topic yet.</span>';
+    } catch (err) {
+      bodyEl.innerHTML = `<span class="err">${esc(cleanErr(err))}</span>`;
+    }
+  }
+
+  async function refreshVoiceprints() {
+    if (!api.listVoiceprints) return;
+    const box = $('#vpList');
+    if (!box) return;
+    try {
+      state.voiceprints = await api.listVoiceprints();
+    } catch {
+      state.voiceprints = [];
+    }
+    if (!state.voiceprints.length) {
+      box.innerHTML = '<span class="mute small">No saved voice profiles yet. Rename any remote speaker in a meeting to enrol their voice automatically.</span>';
+      return;
+    }
+    box.innerHTML = state.voiceprints.map(vp => `
+      <span class="vp-chip">
+        <span>${esc(vp.name)}</span>
+        <span class="mute" style="font-size:11px">(${Math.round(vp.samples || 1)} sample${Math.round(vp.samples || 1) === 1 ? '' : 's'})</span>
+        <button type="button" data-vp-del="${esc(vp.id)}" title="Delete voice profile" aria-label="Delete voice profile ${esc(vp.name)}">✕</button>
+      </span>`).join('');
+  }
+
+  async function refreshMcpCard() {
+    if (!api.getMcpConfig) return;
+    const pre = $('#mcpJsonPre');
+    const lbl = $('#mcpPathLbl');
+    if (!pre) return;
+    try {
+      state.mcpConfig = await api.getMcpConfig();
+      pre.textContent = state.mcpConfig.configJson || '';
+      if (lbl) lbl.textContent = state.mcpConfig.scriptPath || '';
+    } catch {}
+  }
+
+  async function refreshScratchpad() {
+    if (!api.scratchpad) return;
+    const q = $('#spSearch')?.value || '';
+    try {
+      state.scratchNotes = await api.scratchpad.list(q);
+    } catch {
+      state.scratchNotes = [];
+    }
+    const list = $('#spList');
+    if (!list) return;
+    if (!state.scratchNotes.length) {
+      list.innerHTML = `<div class="empty">${q ? 'No matching notes.' : 'No voice scratchpad notes yet. Click Record Voice Note above to capture a thought.'}</div>`;
+      return;
+    }
+    list.innerHTML = state.scratchNotes.map(n => `
+      <div class="sp-card">
+        <div class="sp-card-head">
+          <strong>${esc(n.title)}</strong>
+          <div class="mtg-header-acts">
+            <span class="mute small" style="font-size:12px">${esc(fmtDateShort(n.updatedAt || n.createdAt))}</span>
+            <button type="button" class="mtg-btn sm" data-sp-copy="${esc(n.id)}">Copy</button>
+            <button type="button" class="mtg-btn sm" data-sp-del="${esc(n.id)}" aria-label="Delete note">✕</button>
+          </div>
+        </div>
+        <p class="sp-card-txt">${esc(n.text)}</p>
+      </div>`).join('');
+  }
+
+  function wireWisprExtras() {
+    // Mode tabs (Meetings / Ask All / Action Items)
+    document.querySelectorAll('.mtg-mode-tab').forEach(btn => {
+      btn.onclick = () => switchMeetingView(btn.dataset.mview);
+    });
+
+    // Clickable meeting source links across Ask All, Global Actions, and Pre-Brief
+    $('#v-meetings')?.addEventListener('click', e => {
+      const jump = e.target.closest('[data-jump-mtg]');
+      if (jump) {
+        switchMeetingView('meetings');
+        openMeeting(jump.dataset.jumpMtg);
+      }
+    });
+
+    // Import Recording / Transcript button
+    const impBtn = $('#mtgImportBtn');
+    if (impBtn && api.importDialog) {
+      impBtn.onclick = async () => {
+        impBtn.disabled = true;
+        setStatus('Importing file…');
+        try {
+          const res = await api.importDialog();
+          if (!res.canceled && res.meeting) {
+            await refreshList();
+            switchMeetingView('meetings');
+            await openMeeting(res.meeting.id);
+            setStatus(`Imported "${res.meeting.title}" (${res.meeting.segments.length} lines).`);
+          } else {
+            setStatus('');
+          }
+        } catch (err) {
+          setStatus('Import failed: ' + cleanErr(err), true);
+        } finally {
+          impBtn.disabled = false;
+        }
+      };
+    }
+
+    // Live Catch-Up button
+    const cuBtn = $('#mtgCatchUpBtn');
+    const cuBox = $('#mtgCatchUpBox');
+    if (cuBtn && api.catchUp) {
+      cuBtn.onclick = async () => {
+        const id = state.active.meetingId || state.meeting?.id;
+        if (!id) return;
+        cuBtn.disabled = true;
+        cuBtn.textContent = 'Catching up…';
+        try {
+          const res = await api.catchUp(id, 300);
+          if ($('#mtgCatchUpBody')) $('#mtgCatchUpBody').innerHTML = formatQaAnswer(res.recap || '');
+          if (cuBox) cuBox.style.display = 'grid';
+        } catch (err) {
+          setStatus('Catch-up failed: ' + cleanErr(err), true);
+        } finally {
+          cuBtn.disabled = false;
+          cuBtn.textContent = '⚡ Catch Me Up';
+        }
+      };
+    }
+    $('#mtgCatchUpClose')?.addEventListener('click', () => { if (cuBox) cuBox.style.display = 'none'; });
+    $('#mtgCatchUpBody')?.addEventListener('click', e => {
+      const tsBtn = e.target.closest('[data-jump-sec]');
+      if (tsBtn) jumpToTimestamp(Number(tsBtn.dataset.jumpSec));
+    });
+    $('#mtgBriefClose')?.addEventListener('click', () => { const b = $('#mtgBriefBox'); if (b) b.style.display = 'none'; });
+
+    // Follow-Up Email Draft button (copy-only, never sent)
+    const emBtn = $('#mtgEmailBtn');
+    const emBox = $('#mtgEmailBox');
+    if (emBtn && api.draftEmail) {
+      emBtn.onclick = async () => {
+        if (!state.meeting) return;
+        const targetId = state.meeting.id;
+        emBtn.disabled = true;
+        emBtn.textContent = 'Drafting…';
+        try {
+          const res = await api.draftEmail(targetId);
+          if ($('#mtgEmailTxt')) $('#mtgEmailTxt').value = res.email || '';
+          if (emBox) emBox.style.display = 'grid';
+        } catch (err) {
+          setStatus('Follow-up draft failed: ' + cleanErr(err), true);
+        } finally {
+          emBtn.disabled = false;
+          emBtn.textContent = '✉ Follow-Up';
+        }
+      };
+    }
+    $('#mtgEmailCopyBtn')?.addEventListener('click', e => {
+      const txt = $('#mtgEmailTxt')?.value || '';
+      if (!txt) return;
+      if (api.copyClipboard) api.copyClipboard(txt);
+      else navigator.clipboard.writeText(txt).catch(() => {});
+      const btn = e.currentTarget;
+      btn.textContent = 'Copied!';
+      setTimeout(() => { btn.textContent = 'Copy Draft'; }, 1400);
+    });
+    $('#mtgEmailCloseBtn')?.addEventListener('click', () => { if (emBox) emBox.style.display = 'none'; });
+
+    // Cross-Meeting Ask All
+    const submitAskAll = async q => {
+      const clean = String(q || '').trim();
+      if (!clean || state.askAllBusy || !api.askAll) return;
+      state.askAllBusy = true;
+      const btn = $('#mtgAskAllBtn');
+      if (btn) { btn.disabled = true; btn.textContent = 'Searching…'; }
+      try {
+        const res = await api.askAll(clean);
+        state.askAllTurns.push({ q: clean, a: res.answer || '', sources: res.sources || [] });
+        if ($('#mtgAskAllInp')) $('#mtgAskAllInp').value = '';
+        renderAskAll();
+      } catch (err) {
+        setStatus('Ask All failed: ' + cleanErr(err), true);
+      } finally {
+        state.askAllBusy = false;
+        if (btn) { btn.disabled = false; btn.textContent = 'Ask All'; }
+      }
+    };
+    const askAllForm = $('#mtgAskAllForm');
+    if (askAllForm) askAllForm.onsubmit = e => { e.preventDefault(); submitAskAll($('#mtgAskAllInp')?.value); };
+    $('#mtgAskAllChips')?.addEventListener('click', e => {
+      const c = e.target.closest('[data-askall-q]');
+      if (c) submitAskAll(c.dataset.askallQ);
+    });
+
+    // Global Action Items toggle & refresh
+    $('#mtgActOnlyOpen')?.addEventListener('change', refreshGlobalActions);
+    $('#mtgActRefreshBtn')?.addEventListener('click', refreshGlobalActions);
+    $('#mtgGlobalActionsList')?.addEventListener('change', async e => {
+      const mid = e.target.dataset?.gactMid;
+      const idx = e.target.dataset?.gactIdx;
+      if (!mid || idx === undefined) return;
+      try {
+        await api.toggleAction(mid, Number(idx), e.target.checked);
+        await refreshGlobalActions();
+      } catch (err) {
+        setStatus('Could not update action item: ' + cleanErr(err), true);
+      }
+    });
+
+    // Voiceprints delete in Settings
+    $('#vpList')?.addEventListener('click', async e => {
+      const btn = e.target.closest('[data-vp-del]');
+      if (!btn || !api.deleteVoiceprint) return;
+      try {
+        await api.deleteVoiceprint(btn.dataset.vpDel);
+        await refreshVoiceprints();
+      } catch {}
+    });
+
+    // MCP copy buttons in Settings
+    $('#mcpCopyJsonBtn')?.addEventListener('click', e => {
+      if (!state.mcpConfig?.configJson) return;
+      if (api.copyClipboard) api.copyClipboard(state.mcpConfig.configJson);
+      else navigator.clipboard.writeText(state.mcpConfig.configJson).catch(() => {});
+      const b = e.currentTarget;
+      b.textContent = 'Copied!';
+      setTimeout(() => { b.textContent = 'Copy MCP Config JSON'; }, 1400);
+    });
+    $('#mcpCopyCmdBtn')?.addEventListener('click', e => {
+      if (!state.mcpConfig?.command) return;
+      if (api.copyClipboard) api.copyClipboard(state.mcpConfig.command);
+      else navigator.clipboard.writeText(state.mcpConfig.command).catch(() => {});
+      const b = e.currentTarget;
+      b.textContent = 'Copied!';
+      setTimeout(() => { b.textContent = 'Copy Command'; }, 1400);
+    });
+
+    // Voice Scratchpad tab
+    const spRecBtn = $('#spRecBtn');
+    const spStatus = $('#spStatus');
+    if (spRecBtn) {
+      spRecBtn.onclick = async () => {
+        const b = window.__voxaBridge;
+        if (!b?.startScratchpadRec) return;
+        if (!state.spRecording) {
+          try {
+            await b.startScratchpadRec();
+            state.spRecording = true;
+            spRecBtn.textContent = '■ Stop & Save Voice Note';
+            if (spStatus) spStatus.textContent = 'Listening… speak your note, then click Stop.';
+          } catch (err) {
+            if (spStatus) spStatus.textContent = 'Error: ' + cleanErr(err);
+          }
+        } else {
+          state.spRecording = false;
+          spRecBtn.disabled = true;
+          spRecBtn.textContent = 'Transcribing…';
+          if (spStatus) spStatus.textContent = 'Transcribing & cleaning note…';
+          try {
+            const text = await b.stopScratchpadRec();
+            if (text && api.scratchpad) {
+              await api.scratchpad.add({ text });
+              await refreshScratchpad();
+              if (spStatus) spStatus.textContent = 'Voice note saved.';
+            } else {
+              if (spStatus) spStatus.textContent = 'No speech detected.';
+            }
+          } catch (err) {
+            if (spStatus) spStatus.textContent = 'Error: ' + cleanErr(err);
+          } finally {
+            spRecBtn.disabled = false;
+            spRecBtn.textContent = '● Record Voice Note';
+          }
+        }
+      };
+    }
+    const spSaveBtn = $('#spSaveBtn');
+    if (spSaveBtn && api.scratchpad) {
+      spSaveBtn.onclick = async () => {
+        const ta = $('#spDraft');
+        const text = ta?.value?.trim() || '';
+        if (!text) return;
+        try {
+          await api.scratchpad.add({ text });
+          if (ta) ta.value = '';
+          if (spStatus) spStatus.textContent = 'Saved.';
+          await refreshScratchpad();
+        } catch (err) {
+          if (spStatus) spStatus.textContent = 'Save failed: ' + cleanErr(err);
+        }
+      };
+    }
+    let spSearchT;
+    const spSearch = $('#spSearch');
+    if (spSearch) {
+      spSearch.oninput = () => {
+        clearTimeout(spSearchT);
+        spSearchT = setTimeout(refreshScratchpad, 180);
+      };
+    }
+    $('#spList')?.addEventListener('click', async e => {
+      const cpy = e.target.closest('[data-sp-copy]');
+      if (cpy) {
+        const note = state.scratchNotes.find(n => n.id === cpy.dataset.spCopy);
+        if (note) {
+          if (api.copyClipboard) api.copyClipboard(note.text);
+          else navigator.clipboard.writeText(note.text).catch(() => {});
+          cpy.textContent = 'Copied!';
+          setTimeout(() => { cpy.textContent = 'Copy'; }, 1400);
+        }
+        return;
+      }
+      const del = e.target.closest('[data-sp-del]');
+      if (del && api.scratchpad) {
+        await api.scratchpad.delete(del.dataset.spDel).catch(() => {});
+        await refreshScratchpad();
+      }
+    });
   }
 
   if (document.readyState === 'loading') {
