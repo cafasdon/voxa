@@ -51,6 +51,7 @@ const {
   exportTranscriptMarkdown
 } = require('./store');
 const { FloatingMeetingWindow } = require('./floating-window');
+const { CalendarManager } = require('./calendar-manager');
 
 class MeetingCoordinator {
   constructor(opts = {}) {
@@ -88,6 +89,14 @@ class MeetingCoordinator {
       enabled: true,
       hideFromShare: true,
       onAction: (name, data) => this._handleFloatAction(name, data)
+    });
+
+    this.calendars = new CalendarManager({
+      voxaDir: this.voxaDir,
+      ensureHelperScript: name => this._ensureHelperScript(name),
+      getMeName: () => this.cfg.meetingMeName || 'Me',
+      onUpdated: payload => this._emitRenderer('calendar_updated', payload),
+      onCalendarPrompt: ev => this._onCalendarStartPrompt(ev)
     });
 
     this.detectorProc = null;
@@ -164,6 +173,7 @@ class MeetingCoordinator {
     this._recoverInterruptedMeetings().catch(() => {});
     this._registerIpc();
     this._syncDetector();
+    this.calendars.start();
   }
 
   async _recoverInterruptedMeetings() {
@@ -314,28 +324,66 @@ class MeetingCoordinator {
     }
   }
 
+  _onCalendarStartPrompt(ev) {
+    if (this.session || this.pendingPrompt) return;
+    if ((this.cfg.meetingDetect || 'prompt') === 'manual') return;
+    const promptObj = {
+      app: ev.appHint || ev.accountLabel || 'Calendar',
+      title: ev.title,
+      sessionKey: `cal::${ev.id}`,
+      participants: ev.participants || [],
+      calendarEventId: ev.id,
+      calendarAccount: ev.accountLabel || '',
+      joinUrl: ev.joinUrl || ''
+    };
+    this.pendingPrompt = promptObj;
+    this.floating.update({
+      mode: 'prompt',
+      app: promptObj.app,
+      title: promptObj.title,
+      sessionKey: promptObj.sessionKey
+    });
+    this._emitRenderer('detected', { meeting: promptObj });
+  }
+
   _onDetectorScan(snap) {
     const ev = this.detectorTracker.update(snap);
     if (!ev) return;
 
     if (ev.type === 'detected') {
       if (this.session) return; // already recording
+      const matchedCal = this.calendars.findMatchingEvent({
+        app: ev.meeting.app,
+        windowTitle: ev.meeting.title
+      });
+      const enriched = matchedCal
+        ? {
+            ...ev.meeting,
+            title: matchedCal.title || ev.meeting.title,
+            participants: matchedCal.participants || [],
+            calendarEventId: matchedCal.id,
+            calendarAccount: matchedCal.accountLabel || ''
+          }
+        : ev.meeting;
       const mode = this.cfg.meetingDetect || 'prompt';
       if (mode === 'auto') {
         this.startMeeting({
-          title: ev.meeting.title,
-          app: ev.meeting.app,
-          detectedSessionKey: ev.meeting.sessionKey
+          title: enriched.title,
+          app: enriched.app,
+          participants: enriched.participants,
+          calendarEventId: enriched.calendarEventId,
+          calendarAccount: enriched.calendarAccount,
+          detectedSessionKey: enriched.sessionKey
         }).catch(err => this._emitStatus('Auto-record failed: ' + err.message));
       } else if (mode === 'prompt') {
-        this.pendingPrompt = ev.meeting;
+        this.pendingPrompt = enriched;
         this.floating.update({
           mode: 'prompt',
-          app: ev.meeting.app,
-          title: ev.meeting.title,
-          sessionKey: ev.meeting.sessionKey
+          app: enriched.app,
+          title: enriched.title,
+          sessionKey: enriched.sessionKey
         });
-        this._emitRenderer('detected', { meeting: ev.meeting });
+        this._emitRenderer('detected', { meeting: enriched });
       }
     } else if (ev.type === 'ended') {
       if (this.pendingPrompt && this.pendingPrompt.sessionKey === ev.meeting.sessionKey) {
@@ -355,15 +403,28 @@ class MeetingCoordinator {
 
   _handleFloatAction(name, data) {
     if (name === 'accept_prompt') {
+      const pending = this.pendingPrompt;
       this.pendingPrompt = null;
+      const src = (pending && (!data?.sessionKey || pending.sessionKey === data.sessionKey)) ? pending : (data || {});
       this.startMeeting({
-        title: data?.title || data?.app || 'Meeting',
-        app: data?.app || '',
-        detectedSessionKey: data?.sessionKey || null
+        title: src.title || data?.title || src.app || data?.app || 'Meeting',
+        app: src.app || data?.app || '',
+        participants: src.participants || [],
+        calendarEventId: src.calendarEventId || '',
+        calendarAccount: src.calendarAccount || '',
+        detectedSessionKey: src.sessionKey || data?.sessionKey || null
       }).catch(err => this._emitStatus('Could not start recording: ' + err.message));
     } else if (name === 'dismiss_prompt') {
+      const prevCalId = this.pendingPrompt?.calendarEventId;
       this.pendingPrompt = null;
-      if (data?.sessionKey) this.detectorTracker.dismiss(data.sessionKey);
+      if (data?.sessionKey) {
+        if (String(data.sessionKey).startsWith('cal::')) {
+          this.calendars.dismissCalendarEvent(String(data.sessionKey).slice(5));
+        } else {
+          this.detectorTracker.dismiss(data.sessionKey);
+        }
+      }
+      if (prevCalId) this.calendars.dismissCalendarEvent(prevCalId);
       if (!this.session) this.floating.hide();
       this._emitRenderer('prompt_cleared', {});
     } else if (name === 'pause') {
@@ -411,8 +472,17 @@ class MeetingCoordinator {
   async _startMeetingInternal(opts = {}) {
     const now = new Date();
     const id = createMeetingId(now);
-    const defaultTitle = opts.title?.trim() || `Meeting · ${now.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`;
-    const hasCustomTitle = Boolean(opts.title?.trim());
+    const matchedCal = (!opts.calendarEventId && (!opts.title?.trim() || !(opts.participants && opts.participants.length)))
+      ? this.calendars.findMatchingEvent({ app: opts.app || '', windowTitle: opts.title || '', nowMs: now.getTime() })
+      : null;
+
+    const resolvedTitle = opts.title?.trim() || matchedCal?.title || '';
+    const defaultTitle = resolvedTitle || `Meeting · ${now.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`;
+    const hasCustomTitle = Boolean(resolvedTitle);
+    const rawParticipants = Array.isArray(opts.participants) && opts.participants.length
+      ? opts.participants
+      : (matchedCal?.participants || []);
+    const cleanParticipants = [...new Set(rawParticipants.map(p => String(p || '').trim()).filter(Boolean))];
 
     const diarizer = new MeetingDiarizer({ meName: this.cfg.meetingMeName || 'Me' });
     const chunker = new DualTrackChunker({
@@ -423,12 +493,14 @@ class MeetingCoordinator {
       id,
       title: defaultTitle,
       hasCustomTitle,
-      app: opts.app || '',
+      app: opts.app || matchedCal?.appHint || '',
+      calendarEventId: opts.calendarEventId || matchedCal?.id || '',
+      calendarAccount: opts.calendarAccount || matchedCal?.accountLabel || '',
       createdAt: now.getTime(),
       endedAt: null,
       durationSec: 0,
       status: 'recording',
-      participants: Array.isArray(opts.participants) ? opts.participants.filter(Boolean) : [],
+      participants: cleanParticipants,
       speakers: diarizer.getSpeakers(),
       segments: [],
       notes: opts.notes || '',
@@ -1560,12 +1632,24 @@ class MeetingCoordinator {
     ipcMain.handle('meetings.ask', (_, id, q) => this.askMeeting(id, q));
     ipcMain.handle('meetings.exportText', (_, id, mode) => this.exportMarkdownText(id, mode));
     ipcMain.handle('meetings.exportFile', (_, id) => this.exportMarkdownFile(id));
+
+    // Multi-account calendar integrations
+    ipcMain.handle('meetings.cal.listAccounts', () => this.calendars.listAccounts());
+    ipcMain.handle('meetings.cal.addAccount', (_, payload) => this.calendars.addAccount(payload));
+    ipcMain.handle('meetings.cal.updateAccount', (_, id, patch) => this.calendars.updateAccount(id, patch));
+    ipcMain.handle('meetings.cal.removeAccount', (_, id) => this.calendars.removeAccount(id));
+    ipcMain.handle('meetings.cal.syncAll', () => this.calendars.syncAll());
+    ipcMain.handle('meetings.cal.syncAccount', (_, id) => this.calendars.syncAccount(id));
+    ipcMain.handle('meetings.cal.getUpcoming', () => this.calendars.getUpcomingEvents());
+    ipcMain.handle('meetings.cal.cancelOAuth', () => { this.calendars.cancelOAuth(); return true; });
+    ipcMain.handle('meetings.cal.openJoinUrl', (_, url) => this.calendars.openJoinUrl(url));
   }
 
   cleanup() {
     clearInterval(this._tickTimer);
     clearInterval(this._saveTimer);
     this._stopDetector();
+    this.calendars.stop();
     this.groq.abortAll?.('Voxa is quitting');
     if (this.session) {
       this.session.chunkQueue.length = 0;

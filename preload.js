@@ -54,6 +54,17 @@ window.voxaMeetings = {
   ask: (id, q) => inv('meetings.ask', id, q),
   exportText: (id, mode) => inv('meetings.exportText', id, mode),
   exportFile: id => inv('meetings.exportFile', id),
+  calendar: {
+    listAccounts: () => inv('meetings.cal.listAccounts'),
+    addAccount: payload => inv('meetings.cal.addAccount', payload),
+    updateAccount: (id, patch) => inv('meetings.cal.updateAccount', id, patch),
+    removeAccount: id => inv('meetings.cal.removeAccount', id),
+    syncAll: () => inv('meetings.cal.syncAll'),
+    syncAccount: id => inv('meetings.cal.syncAccount', id),
+    getUpcoming: () => inv('meetings.cal.getUpcoming'),
+    cancelOAuth: () => inv('meetings.cal.cancelOAuth'),
+    openJoinUrl: url => inv('meetings.cal.openJoinUrl', url)
+  },
   copyClipboard: text => { clipboard.writeText(String(text || '')); return true; },
   onEvent: fn => {
     const listener = (_, ev) => { try { fn(ev); } catch (e) { console.error(e); } };

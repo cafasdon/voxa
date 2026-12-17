@@ -41,7 +41,11 @@
     summarizing: false,
     summaryError: null,
     askError: null,
-    renderDevices: []
+    renderDevices: [],
+    calAccounts: [],
+    upcoming: [],
+    calBusy: false,
+    calConfirmRemoveId: null
   };
 
   let notesSaveTimer = null;
@@ -55,6 +59,7 @@
   let configLoaded = false;
   let confirmDeleteId = null;
   let confirmDeleteTimer = null;
+  let calConfirmRemoveTimer = null;
   let flashTimer = null;
   let flashedEl = null;
   let devRefTimer = null;
@@ -907,7 +912,16 @@
         return;
       }
       const p = state.pendingPrompt;
-      if (p) startNewMeeting({ title: p.title, app: p.app, detectedSessionKey: p.sessionKey });
+      if (p) {
+        startNewMeeting({
+          title: p.title,
+          app: p.app,
+          participants: p.participants || [],
+          calendarEventId: p.calendarEventId || '',
+          calendarAccount: p.calendarAccount || '',
+          detectedSessionKey: p.sessionKey
+        });
+      }
     };
     $('#mtgDetectDis').onclick = async () => {
       if (state.callEndedHint && state.active.active) {
@@ -1579,13 +1593,397 @@
         }
         refreshList();
       }
+
+      if (ev.type === 'calendar_updated') {
+        state.calAccounts = Array.isArray(ev.accounts) ? ev.accounts : state.calAccounts;
+        state.upcoming = Array.isArray(ev.upcoming) ? ev.upcoming : state.upcoming;
+        renderUpcoming();
+        renderCalendarAccounts();
+      }
     });
+  }
+
+  /* ---------- Multi-Account Calendar UI ---------- */
+
+  const CAL_PROVIDER_LABELS = {
+    ics: 'ICS URL',
+    google: 'Google',
+    microsoft: 'Microsoft 365',
+    caldav: 'CalDAV',
+    outlook_local: 'Outlook Desktop'
+  };
+
+  function fmtUpcomingTime(ev) {
+    const now = Date.now();
+    if (ev.allDay) return 'All day';
+    if (ev.isLive) return '● Now';
+    const diffMin = Math.round((ev.startMs - now) / 60000);
+    if (diffMin > 0 && diffMin < 60) return `In ${diffMin}m`;
+    const d = new Date(ev.startMs);
+    const today = new Date();
+    const sameDay = d.getFullYear() === today.getFullYear() && d.getMonth() === today.getMonth() && d.getDate() === today.getDate();
+    const timeStr = d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+    return sameDay ? timeStr : `${d.toLocaleDateString(undefined, { weekday: 'short' })} ${timeStr}`;
+  }
+
+  function renderUpcoming() {
+    const wrap = $('#mtgUpcomingWrap');
+    const list = $('#mtgUpcomingList');
+    if (!wrap || !list) return;
+    if (!state.calAccounts.length && !state.upcoming.length) {
+      wrap.style.display = 'none';
+      return;
+    }
+    wrap.style.display = 'grid';
+    const items = state.upcoming.slice(0, 6);
+    if (!items.length) {
+      list.innerHTML = '<div class="mute small" style="font-size:12px;padding:2px">No upcoming meetings in the next 48h.</div>';
+      return;
+    }
+    list.innerHTML = items.map(ev => {
+      const attTxt = ev.participants?.length ? ` · ${ev.participants.length} guest${ev.participants.length === 1 ? '' : 's'}` : '';
+      const joinBtn = ev.joinUrl
+        ? `<button type="button" class="mtg-btn primary sm" data-up-join="${esc(ev.id)}" title="Open meeting link and start recording">↗ Join &amp; Record</button>`
+        : '';
+      return `
+        <div class="mtg-up-item ${ev.isLive ? 'live' : ''}">
+          <div class="mtg-up-top">
+            <span class="mtg-up-dot" style="background:${safeColor(ev.accountColor)}"></span>
+            <span class="mtg-up-time">${esc(fmtUpcomingTime(ev))}</span>
+            <span>${esc(ev.appHint || ev.accountLabel)}${esc(attTxt)}</span>
+          </div>
+          <div class="mtg-up-title" title="${esc(ev.title)}">${esc(ev.title)}</div>
+          <div class="mtg-up-acts">
+            ${joinBtn}
+            <button type="button" class="mtg-btn sm" data-up-rec="${esc(ev.id)}">● Record</button>
+          </div>
+        </div>`;
+    }).join('');
+  }
+
+  function setCalFormMsg(msg, isError = false) {
+    const el = $('#calFormMsg');
+    if (!el) return;
+    el.textContent = msg || '';
+    el.classList.toggle('err', Boolean(isError && msg));
+  }
+
+  function updateCalProviderFields() {
+    const prov = $('#calProvider')?.value || 'ics';
+    const show = (sel, on) => { const el = $(sel); if (el) el.style.display = on ? 'grid' : 'none'; };
+    show('#calFieldsIcs', prov === 'ics');
+    show('#calFieldsOAuth', prov === 'google' || prov === 'microsoft');
+    show('#calFieldsCalDav', prov === 'caldav');
+    show('#calFieldsOutlook', prov === 'outlook_local');
+    const gSec = $('#calGoogleSecretWrap');
+    if (gSec) gSec.style.display = prov === 'google' ? 'grid' : 'none';
+    const msTen = $('#calMsTenantWrap');
+    if (msTen) msTen.style.display = prov === 'microsoft' ? 'grid' : 'none';
+    const addBtn = $('#calAddBtn');
+    if (addBtn && !state.calBusy) {
+      if (prov === 'google') addBtn.textContent = 'Connect Google Account';
+      else if (prov === 'microsoft') addBtn.textContent = 'Connect Microsoft 365 Account';
+      else if (prov === 'caldav') addBtn.textContent = 'Connect CalDAV Account';
+      else if (prov === 'outlook_local') addBtn.textContent = 'Connect Local Outlook';
+      else addBtn.textContent = '+ Add ICS Calendar';
+    }
+  }
+
+  function renderCalendarAccounts() {
+    const box = $('#calAccList');
+    if (!box) return;
+    if (!state.calAccounts.length) {
+      box.innerHTML = '<div class="empty" style="padding:14px;font-size:13px">No calendar accounts connected yet. Add one below to see upcoming meetings and auto-populate titles &amp; speakers.</div>';
+      return;
+    }
+    box.innerHTML = state.calAccounts.map(acc => {
+      const provLabel = CAL_PROVIDER_LABELS[acc.provider] || acc.provider;
+      const detail = acc.email || acc.maskedUrl || acc.username || acc.serverUrl || '';
+      const syncInfo = acc.lastSyncAt
+        ? `Synced · ${acc.eventCount} upcoming`
+        : 'Not synced yet';
+      const isConfirm = state.calConfirmRemoveId === acc.id;
+      const subcals = (acc.calendars || []).length > 1
+        ? `<div class="cal-subcals">${acc.calendars.map(c => `
+            <label class="cal-subcal-chip">
+              <input type="checkbox" data-cal-sub="${esc(acc.id)}" data-cal-sub-id="${esc(c.id)}" ${c.selected ? 'checked' : ''}>
+              <span>${esc(c.name)}</span>
+            </label>`).join('')}</div>`
+        : '';
+      const reconnBtn = (acc.provider === 'google' || acc.provider === 'microsoft')
+        ? `<button type="button" class="mtg-btn sm" data-cal-reconn="${esc(acc.id)}">Reconnect</button>`
+        : '';
+      return `
+        <div class="cal-acc-card">
+          <div class="cal-acc-head">
+            <div class="cal-acc-id">
+              <span class="mtg-up-dot" style="background:${safeColor(acc.color)}"></span>
+              <span class="cal-acc-name">${esc(acc.label)}</span>
+              <span class="mtg-badge">${esc(provLabel)}</span>
+            </div>
+            <div class="cal-acc-acts">
+              <button type="button" class="mtg-btn sm" data-cal-sync="${esc(acc.id)}">↻ Sync</button>
+              ${reconnBtn}
+              <button type="button" class="mtg-btn sm${isConfirm ? ' danger' : ''}" data-cal-rm="${esc(acc.id)}">${isConfirm ? 'Confirm remove?' : 'Remove'}</button>
+            </div>
+          </div>
+          <div class="cal-acc-meta">
+            ${detail ? `<span>${esc(detail)}</span><span>·</span>` : ''}
+            <span>${esc(syncInfo)}</span>
+          </div>
+          ${acc.lastError ? `<div class="cal-acc-err">${esc(acc.lastError)}</div>` : ''}
+          <div class="cal-acc-togs">
+            <label><input type="checkbox" data-cal-tog="${esc(acc.id)}" data-cal-field="enabled" ${acc.enabled ? 'checked' : ''}>Enabled</label>
+            <label><input type="checkbox" data-cal-tog="${esc(acc.id)}" data-cal-field="autoMatch" ${acc.autoMatch ? 'checked' : ''}>Auto-match title &amp; attendees</label>
+            <label><input type="checkbox" data-cal-tog="${esc(acc.id)}" data-cal-field="promptAtStart" ${acc.promptAtStart ? 'checked' : ''}>Prompt at start</label>
+          </div>
+          ${subcals}
+        </div>`;
+    }).join('');
+  }
+
+  async function refreshCalendars() {
+    if (!api.calendar) return;
+    try {
+      const [accounts, upcoming] = await Promise.all([
+        api.calendar.listAccounts(),
+        api.calendar.getUpcoming()
+      ]);
+      state.calAccounts = Array.isArray(accounts) ? accounts : [];
+      state.upcoming = Array.isArray(upcoming) ? upcoming : [];
+      renderUpcoming();
+      renderCalendarAccounts();
+    } catch {}
+  }
+
+  function wireCalendarEvents() {
+    if (!api.calendar) return;
+
+    const upList = $('#mtgUpcomingList');
+    if (upList) {
+      upList.addEventListener('click', async e => {
+        const recBtn = e.target.closest('[data-up-rec]');
+        const joinBtn = e.target.closest('[data-up-join]');
+        const targetId = recBtn?.dataset.upRec || joinBtn?.dataset.upJoin;
+        if (!targetId) return;
+        const ev = state.upcoming.find(x => x.id === targetId);
+        if (!ev) return;
+        if (joinBtn && ev.joinUrl) {
+          api.calendar.openJoinUrl(ev.joinUrl).catch(err => setStatus('Could not open meeting link: ' + cleanErr(err), true));
+        }
+        startNewMeeting({
+          title: ev.title,
+          app: ev.appHint || '',
+          participants: ev.participants || [],
+          calendarEventId: ev.id,
+          calendarAccount: ev.accountLabel || ''
+        });
+      });
+    }
+
+    const upSync = $('#mtgUpSyncBtn');
+    if (upSync) {
+      upSync.onclick = async () => {
+        upSync.disabled = true;
+        try { await api.calendar.syncAll(); }
+        catch (err) { setStatus('Calendar sync failed: ' + cleanErr(err), true); }
+        finally { upSync.disabled = false; }
+      };
+    }
+    const upCfg = $('#mtgUpCfgBtn');
+    if (upCfg) {
+      upCfg.onclick = () => {
+        document.querySelector('[data-v=settings]')?.click();
+        $('#calAccList')?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      };
+    }
+
+    const provSel = $('#calProvider');
+    if (provSel) provSel.onchange = updateCalProviderFields;
+    updateCalProviderFields();
+
+    const addCard = $('#calAddCard');
+    if (addCard) {
+      addCard.addEventListener('click', e => {
+        const pre = e.target.closest('[data-caldav-preset]');
+        if (!pre) return;
+        const kind = pre.dataset.caldavPreset;
+        const urlEl = $('#calDavUrl');
+        const lblEl = $('#calLabel');
+        if (kind === 'icloud') {
+          if (urlEl) urlEl.value = 'https://caldav.icloud.com';
+          if (lblEl && !lblEl.value.trim()) lblEl.value = 'Apple iCloud';
+        } else if (kind === 'fastmail') {
+          if (urlEl) urlEl.value = 'https://caldav.fastmail.com';
+          if (lblEl && !lblEl.value.trim()) lblEl.value = 'Fastmail';
+        } else if (kind === 'nextcloud') {
+          if (urlEl) urlEl.value = 'https://your-server.example/remote.php/dav/';
+          if (lblEl && !lblEl.value.trim()) lblEl.value = 'Nextcloud';
+        }
+      });
+    }
+
+    const syncAllBtn = $('#calSyncAllBtn');
+    if (syncAllBtn) {
+      syncAllBtn.onclick = async () => {
+        syncAllBtn.disabled = true;
+        setCalFormMsg('Syncing calendars…');
+        try {
+          await api.calendar.syncAll();
+          setCalFormMsg('Calendars synced.');
+        } catch (err) {
+          setCalFormMsg('Sync failed: ' + cleanErr(err), true);
+        } finally {
+          syncAllBtn.disabled = false;
+        }
+      };
+    }
+
+    const cancelOAuthBtn = $('#calCancelOAuthBtn');
+    if (cancelOAuthBtn) {
+      cancelOAuthBtn.onclick = () => api.calendar.cancelOAuth().catch(() => {});
+    }
+
+    const addBtn = $('#calAddBtn');
+    if (addBtn) {
+      addBtn.onclick = async () => {
+        if (state.calBusy) return;
+        const provider = $('#calProvider')?.value || 'ics';
+        const payload = {
+          provider,
+          label: $('#calLabel')?.value?.trim() || '',
+          autoMatch: $('#calAutoMatch')?.checked !== false,
+          promptAtStart: Boolean($('#calPromptStart')?.checked)
+        };
+        if (provider === 'ics') {
+          payload.icsUrl = $('#calIcsUrl')?.value?.trim() || '';
+          payload.email = $('#calIcsEmail')?.value?.trim() || '';
+        } else if (provider === 'google' || provider === 'microsoft') {
+          payload.clientId = $('#calClientId')?.value?.trim() || '';
+          payload.clientSecret = $('#calClientSecret')?.value?.trim() || '';
+          payload.tenant = $('#calMsTenant')?.value?.trim() || 'common';
+        } else if (provider === 'caldav') {
+          payload.serverUrl = $('#calDavUrl')?.value?.trim() || '';
+          payload.username = $('#calDavUser')?.value?.trim() || '';
+          payload.password = $('#calDavPass')?.value || '';
+        }
+
+        state.calBusy = true;
+        addBtn.disabled = true;
+        const isOAuth = provider === 'google' || provider === 'microsoft';
+        if (cancelOAuthBtn) cancelOAuthBtn.style.display = isOAuth ? 'inline-flex' : 'none';
+        setCalFormMsg(isOAuth ? 'Finish sign-in in your browser…' : 'Connecting and syncing calendar…');
+        try {
+          await api.calendar.addAccount(payload);
+          if ($('#calLabel')) $('#calLabel').value = '';
+          if ($('#calIcsUrl')) $('#calIcsUrl').value = '';
+          if ($('#calDavPass')) $('#calDavPass').value = '';
+          if ($('#calClientSecret')) $('#calClientSecret').value = '';
+          setCalFormMsg('Calendar connected and synced.');
+          await refreshCalendars();
+        } catch (err) {
+          setCalFormMsg(cleanErr(err), true);
+        } finally {
+          state.calBusy = false;
+          addBtn.disabled = false;
+          if (cancelOAuthBtn) cancelOAuthBtn.style.display = 'none';
+          updateCalProviderFields();
+        }
+      };
+    }
+
+    const accList = $('#calAccList');
+    if (accList) {
+      accList.addEventListener('click', async e => {
+        const syncBtn = e.target.closest('[data-cal-sync]');
+        if (syncBtn) {
+          const id = syncBtn.dataset.calSync;
+          syncBtn.disabled = true;
+          try { await api.calendar.syncAccount(id); }
+          catch (err) { setCalFormMsg(cleanErr(err), true); }
+          finally { syncBtn.disabled = false; }
+          return;
+        }
+        const reconnBtn = e.target.closest('[data-cal-reconn]');
+        if (reconnBtn) {
+          const id = reconnBtn.dataset.calReconn;
+          const acc = state.calAccounts.find(a => a.id === id);
+          if (!acc) return;
+          setCalFormMsg('Finish re-authentication in your browser…');
+          if (cancelOAuthBtn) cancelOAuthBtn.style.display = 'inline-flex';
+          try {
+            await api.calendar.addAccount({ provider: acc.provider, existingAccountId: acc.id, clientId: acc.clientId, tenant: acc.tenant });
+            setCalFormMsg('Account reconnected.');
+            await refreshCalendars();
+          } catch (err) {
+            setCalFormMsg(cleanErr(err), true);
+          } finally {
+            if (cancelOAuthBtn) cancelOAuthBtn.style.display = 'none';
+          }
+          return;
+        }
+        const rmBtn = e.target.closest('[data-cal-rm]');
+        if (rmBtn) {
+          const id = rmBtn.dataset.calRm;
+          if (state.calConfirmRemoveId !== id) {
+            state.calConfirmRemoveId = id;
+            clearTimeout(calConfirmRemoveTimer);
+            renderCalendarAccounts();
+            calConfirmRemoveTimer = setTimeout(() => {
+              if (state.calConfirmRemoveId === id) {
+                state.calConfirmRemoveId = null;
+                calConfirmRemoveTimer = null;
+                renderCalendarAccounts();
+              }
+            }, 3000);
+            return;
+          }
+          state.calConfirmRemoveId = null;
+          clearTimeout(calConfirmRemoveTimer);
+          calConfirmRemoveTimer = null;
+          try {
+            await api.calendar.removeAccount(id);
+            await refreshCalendars();
+          } catch (err) {
+            setCalFormMsg(cleanErr(err), true);
+          }
+        }
+      });
+
+      accList.addEventListener('change', async e => {
+        const tog = e.target.closest('[data-cal-tog]');
+        if (tog) {
+          const id = tog.dataset.calTog;
+          const field = tog.dataset.calField;
+          try {
+            await api.calendar.updateAccount(id, { [field]: tog.checked });
+          } catch (err) {
+            setCalFormMsg(cleanErr(err), true);
+            await refreshCalendars();
+          }
+          return;
+        }
+        const sub = e.target.closest('[data-cal-sub]');
+        if (sub) {
+          const id = sub.dataset.calSub;
+          const checked = [...accList.querySelectorAll(`[data-cal-sub="${CSS.escape(id)}"]:checked`)]
+            .map(el => el.dataset.calSubId);
+          try {
+            await api.calendar.updateAccount(id, { selectedCalendarIds: checked });
+          } catch (err) {
+            setCalFormMsg(cleanErr(err), true);
+            await refreshCalendars();
+          }
+        }
+      });
+    }
   }
 
   /* ---------- Boot ---------- */
 
   async function init() {
     wireDomEvents();
+    wireCalendarEvents();
     subscribeEvents();
 
     window.__voxaOnConfigLoaded = () => {
@@ -1604,6 +2002,7 @@
     state.pendingPrompt = state.active.pendingPrompt || null;
     renderTopControls();
     await refreshList();
+    refreshCalendars();
     if (state.active.active && state.active.meetingId) {
       await openMeeting(state.active.meetingId);
     } else if (state.list.length > 0) {

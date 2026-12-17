@@ -818,3 +818,242 @@ main.wide-main {
   .mtg-grid { grid-template-columns: 1fr; }
   .mtg-list-col { max-height: 220px; }
 }
+
+/* Upcoming Calendar Strip in Meetings Sidebar */
+.mtg-upcoming {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 9px;
+  display: grid;
+  gap: 6px;
+}
+.mtg-up-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--mute);
+}
+.mtg-up-head-acts {
+  display: flex;
+  gap: 4px;
+}
+.mtg-up-icon {
+  min-height: 22px;
+  min-width: 22px;
+  padding: 0 5px;
+  font-size: 12px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--mute);
+}
+.mtg-up-icon:hover {
+  border-color: var(--line);
+  color: var(--ink);
+}
+.mtg-up-list {
+  display: grid;
+  gap: 6px;
+  max-height: 195px;
+  overflow-y: auto;
+}
+.mtg-up-item {
+  background: var(--plane);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 7px 8px;
+  display: grid;
+  gap: 4px;
+}
+.mtg-up-item.live {
+  border-color: rgba(255, 46, 147, 0.65);
+  background: #23111d;
+}
+.mtg-up-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--mute);
+}
+.mtg-up-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+.mtg-up-time {
+  font-weight: 600;
+  color: #dfd0da;
+  font-variant-numeric: tabular-nums;
+}
+.mtg-up-item.live .mtg-up-time {
+  color: #ff7ab9;
+}
+.mtg-up-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mtg-up-acts {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.mtg-up-acts .mtg-btn.sm {
+  min-height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+/* Multi-Account Calendar Settings */
+.cal-acc-list {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.cal-acc-card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: grid;
+  gap: 8px;
+}
+.cal-acc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.cal-acc-id {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.cal-acc-name {
+  font-weight: 600;
+  font-size: 15px;
+}
+.cal-acc-meta {
+  font-size: 12px;
+  color: var(--mute);
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.cal-acc-err {
+  font-size: 12px;
+  color: #ff8fb8;
+  background: rgba(255, 46, 147, 0.12);
+  border: 1px solid rgba(255, 46, 147, 0.3);
+  border-radius: 8px;
+  padding: 5px 8px;
+}
+.cal-acc-togs {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.cal-acc-togs label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.cal-acc-togs input[type=checkbox] {
+  width: 16px;
+  height: 16px;
+}
+.cal-subcals {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+.cal-subcal-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  background: var(--plane);
+  border: 1px solid var(--line);
+  border-radius: 99px;
+  padding: 3px 9px;
+  cursor: pointer;
+}
+.cal-subcal-chip input[type=checkbox] {
+  width: 14px;
+  height: 14px;
+}
+.cal-acc-acts {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.cal-add-card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 14px 16px;
+  display: grid;
+  gap: 10px;
+}
+.cal-add-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+}
+.cal-provider-fields {
+  display: grid;
+  gap: 8px;
+}
+.cal-presets {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.cal-add-opts {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.cal-add-opts .tog {
+  margin: 2px 0;
+  font-size: 13px;
+}
+.cal-add-opts .tog input {
+  width: 16px;
+  height: 16px;
+}
+.cal-add-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.cal-form-msg {
+  font-size: 13px;
+  color: var(--mute);
+}
+.cal-form-msg.err {
+  color: #ff8fb8;
+}
+@media (max-width: 680px) {
+  .cal-add-grid { grid-template-columns: 1fr; }
+}

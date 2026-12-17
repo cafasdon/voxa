@@ -154,6 +154,16 @@ main{padding:clamp(20px,3vw,40px);max-width:1040px;width:100%}
 
     <div class="mtg-grid">
       <div class="mtg-list-col">
+        <div class="mtg-upcoming" id="mtgUpcomingWrap" style="display:none">
+          <div class="mtg-up-head">
+            <span>Upcoming</span>
+            <div class="mtg-up-head-acts">
+              <button type="button" class="mtg-up-icon" id="mtgUpSyncBtn" title="Sync calendars" aria-label="Sync calendars">↻</button>
+              <button type="button" class="mtg-up-icon" id="mtgUpCfgBtn" title="Configure calendars in Settings" aria-label="Configure calendars">⚙</button>
+            </div>
+          </div>
+          <div class="mtg-up-list" id="mtgUpcomingList"></div>
+        </div>
         <input class="mtg-search" id="mtgSearch" aria-label="Search meetings" placeholder="Search meetings, notes, transcript…">
         <div class="mtg-list" id="mtgList"></div>
       </div>
@@ -396,6 +406,87 @@ code{font-size:13px;background:var(--plane);padding:2px 6px;border-radius:6px;ov
       <label class="tog"><input type="checkbox" id="mtgAutoSum">Auto-summarize with Groq when a meeting ends</label>
     </div>
     <div class="btnrow"><button type="button" id="mtgDevRef">Refresh system audio devices</button></div>
+    <h2>Calendars (Multi-Account)</h2>
+    <p class="mute small" style="grid-column:1/-1;margin:4px 0 10px">Connect any number of work or personal calendars (ICS URL, Google Calendar, Microsoft 365, CalDAV, or Classic Outlook). Credentials are encrypted locally on this PC via Windows DPAPI and auto-populate meeting titles and attendees for speaker identification.</p>
+    <div id="calAccList" class="cal-acc-list" style="grid-column:1/-1"></div>
+    <div class="btnrow" style="margin-bottom:14px">
+      <button type="button" id="calSyncAllBtn">↻ Sync all calendars</button>
+    </div>
+    <div class="cal-add-card" id="calAddCard" style="grid-column:1/-1">
+      <div class="cal-add-grid">
+        <label class="f">Calendar integration
+          <select id="calProvider">
+            <option value="ics">Private ICS / iCal URL (Google, Outlook, iCloud, Fastmail, Nextcloud)</option>
+            <option value="google">Google Calendar (OAuth PKCE — full attendees &amp; Meet links)</option>
+            <option value="microsoft">Microsoft 365 / Outlook.com (OAuth PKCE — work &amp; personal)</option>
+            <option value="caldav">CalDAV (Apple iCloud, Fastmail, Nextcloud, Radicale)</option>
+            <option value="outlook_local">Local Classic Outlook (Windows desktop — zero OAuth)</option>
+          </select>
+        </label>
+        <label class="f">Account label
+          <input id="calLabel" placeholder="e.g. Work M365, Personal Gmail">
+        </label>
+      </div>
+
+      <div id="calFieldsIcs" class="cal-provider-fields">
+        <label class="f">Private ICS / iCal URL
+          <small>Paste the secret <code>.ics</code> or <code>webcal://</code> link from Google Calendar, Outlook Web, or iCloud.</small>
+          <input id="calIcsUrl" type="password" autocomplete="off" placeholder="https://calendar.google.com/calendar/ical/…/basic.ics">
+        </label>
+        <label class="f">Your email on this calendar (optional)
+          <small>Used to exclude yourself from remote speaker names and ignore declined invites.</small>
+          <input id="calIcsEmail" placeholder="you@company.com">
+        </label>
+      </div>
+
+      <div id="calFieldsOAuth" class="cal-provider-fields" style="display:none">
+        <label class="f" id="calOAuthIdLbl">OAuth Client ID
+          <small id="calOAuthHelp">Create a free Desktop OAuth Client ID (loopback <code>http://127.0.0.1</code>) in Google Cloud Console or Microsoft Entra.</small>
+          <input id="calClientId" autocomplete="off" placeholder="Client ID">
+        </label>
+        <label class="f" id="calGoogleSecretWrap">Client Secret (optional for Google Desktop OAuth)
+          <input id="calClientSecret" type="password" autocomplete="off" placeholder="Optional client secret">
+        </label>
+        <label class="f" id="calMsTenantWrap" style="display:none">Tenant ID
+          <small>Use <code>common</code> for both Work/School and Personal Microsoft accounts, or your organisation tenant ID.</small>
+          <input id="calMsTenant" value="common" placeholder="common">
+        </label>
+      </div>
+
+      <div id="calFieldsCalDav" class="cal-provider-fields" style="display:none">
+        <div class="cal-presets">
+          <span class="mute small">Quick presets:</span>
+          <button type="button" class="mtg-btn sm" data-caldav-preset="icloud">Apple iCloud</button>
+          <button type="button" class="mtg-btn sm" data-caldav-preset="fastmail">Fastmail</button>
+          <button type="button" class="mtg-btn sm" data-caldav-preset="nextcloud">Nextcloud</button>
+        </div>
+        <label class="f">CalDAV Server URL
+          <input id="calDavUrl" placeholder="https://caldav.icloud.com">
+        </label>
+        <div class="cal-add-grid">
+          <label class="f">Username / Email
+            <input id="calDavUser" autocomplete="off" placeholder="you@icloud.com">
+          </label>
+          <label class="f">App-Specific Password
+            <input id="calDavPass" type="password" autocomplete="off" placeholder="App-specific password">
+          </label>
+        </div>
+      </div>
+
+      <div id="calFieldsOutlook" class="cal-provider-fields" style="display:none">
+        <p class="mute small" style="margin:0">Reads your signed-in Classic Microsoft Outlook desktop calendars directly via local Windows COM — works even on corporate Exchange tenants that block ICS links and custom OAuth apps.</p>
+      </div>
+
+      <div class="cal-add-opts">
+        <label class="tog"><input type="checkbox" id="calAutoMatch" checked>Auto-fill meeting title &amp; attendees when recording</label>
+        <label class="tog"><input type="checkbox" id="calPromptStart">Prompt to record when scheduled meetings start</label>
+      </div>
+      <div class="cal-add-foot">
+        <button type="button" class="mtg-btn primary sm" id="calAddBtn">+ Add Calendar Account</button>
+        <button type="button" class="mtg-btn sm" id="calCancelOAuthBtn" style="display:none">Cancel sign-in</button>
+        <span class="cal-form-msg" id="calFormMsg" role="status" aria-live="polite"></span>
+      </div>
+    </div>
     <h2>Usage</h2>
     <div class="usage" id="usageSet" style="grid-column:1/-1;margin:0">
       <div class="ur"><span>Last hour</span><div class="bar"><i id="shBar"></i></div><em id="shTxt"></em></div>
